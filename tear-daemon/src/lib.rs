@@ -233,6 +233,7 @@ impl DaemonHandle {
             let _ = h.join();
         }
         self._inproc.release_durable();
+        self.praca.settle();
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -2716,6 +2717,7 @@ mod tests {
                 "live store bound the project root"
             );
         });
+        store.settle();
         assert!(path.exists(), "store persisted the binding to disk");
 
         let reloaded = crate::praca_store::PracaStore::open(path.clone());
@@ -2788,6 +2790,7 @@ mod tests {
                 "killed session's record removed"
             );
         });
+        store.settle();
         let reloaded = crate::praca_store::PracaStore::open(path.clone());
         reloaded.with(|p| assert!(p.binding.lookup(&project).is_none()));
 

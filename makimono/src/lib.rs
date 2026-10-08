@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
 pub mod atomic;
+mod docs;
 mod ending;
 mod journal;
 mod lease;
 #[cfg(feature = "bench-probes")]
 pub mod probes;
 mod store;
+pub mod sync;
+mod syncer;
+mod worker;
 
+pub use docs::{DEBOUNCE, DocWriter};
 pub use ending::{Ending, Human, Verdict, classify, now_unix};
-pub use journal::{Chunk, Journal, JournalBounds};
+pub use journal::{Chunk, Journal, JournalBounds, SyncerStats};
 pub use lease::{Lease, Raised};
 pub use store::{PaneDir, PaneMeta, SessionDir, Store};
+pub use sync::{BytePath, BytePathTally, Guarantee, JournalSync};
 
 #[cfg(test)]
 pub(crate) mod testdir {

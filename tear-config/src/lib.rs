@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
+pub use tear_types::journal_sync::{Guarantee, JournalSync};
 use tear_types::{KeyBind, KeyChord, StatusBar, TearTheme};
 
 /// Failure modes for config loading.
@@ -197,13 +198,51 @@ pub enum SessionDurability {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "JournalConfigDoc")]
 pub struct JournalConfig {
-    #[serde(default = "default_journal_max_bytes")]
     pub max_bytes_per_pane: u64,
-    #[serde(default = "default_journal_segment_bytes")]
     pub segment_bytes: u64,
-    #[serde(default = "default_journal_fsync_ms")]
-    pub fsync_interval_ms: u64,
+    pub sync: JournalSync,
+}
+
+#[derive(Deserialize)]
+struct JournalConfigDoc {
+    #[serde(default = "default_journal_max_bytes")]
+    max_bytes_per_pane: u64,
+    #[serde(default = "default_journal_segment_bytes")]
+    segment_bytes: u64,
+    #[serde(default)]
+    sync: Option<JournalSync>,
+    #[serde(default)]
+    fsync_interval_ms: Option<u64>,
+}
+
+impl From<JournalConfigDoc> for JournalConfig {
+    fn from(doc: JournalConfigDoc) -> Self {
+        let legacy = doc
+            .fsync_interval_ms
+            .map(JournalSync::from_legacy_interval_ms);
+        let sync = match (doc.sync, legacy) {
+            (Some(sync), Some(legacy)) => {
+                if sync != legacy {
+                    warn!(
+                        sync = %sync.label(),
+                        ignored = %legacy.label(),
+                        "sessions.journal: both sync and the legacy fsync_interval_ms are set; sync wins"
+                    );
+                }
+                sync
+            }
+            (Some(sync), None) => sync,
+            (None, Some(legacy)) => legacy,
+            (None, None) => JournalSync::default(),
+        };
+        Self {
+            max_bytes_per_pane: doc.max_bytes_per_pane,
+            segment_bytes: doc.segment_bytes,
+            sync,
+        }
+    }
 }
 
 impl Default for JournalConfig {
@@ -211,7 +250,7 @@ impl Default for JournalConfig {
         Self {
             max_bytes_per_pane: default_journal_max_bytes(),
             segment_bytes: default_journal_segment_bytes(),
-            fsync_interval_ms: default_journal_fsync_ms(),
+            sync: JournalSync::default(),
         }
     }
 }
@@ -222,10 +261,6 @@ fn default_journal_max_bytes() -> u64 {
 
 fn default_journal_segment_bytes() -> u64 {
     4 * 1024 * 1024
-}
-
-fn default_journal_fsync_ms() -> u64 {
-    1000
 }
 
 /// Per-pane scrollback policy. Every knob is operator-tunable;
@@ -1050,11 +1085,94 @@ mod sessions_tests {
         assert_eq!(cfg.sessions.durability, SessionDurability::Held);
         assert_eq!(cfg.sessions.journal.max_bytes_per_pane, 1_048_576);
         assert_eq!(cfg.sessions.journal.segment_bytes, 4 * 1024 * 1024);
-        assert_eq!(cfg.sessions.journal.fsync_interval_ms, 1000);
+        assert_eq!(cfg.sessions.journal.sync, JournalSync::default());
         assert!(cfg.sessions.holder_program.is_none());
         let back: TearConfig =
             serde_yaml_ng::from_str(&serde_yaml_ng::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.sessions, cfg.sessions);
+    }
+
+    fn journal(yaml: &str) -> Result<JournalConfig, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str::<TearConfig>(&format!("sessions:\n  journal:\n{yaml}"))
+            .map(|c| c.sessions.journal)
+    }
+
+    #[test]
+    fn journal_sync_defaults_to_group_commit_persisted_every_second_or_mebibyte() {
+        let nz = |n: u64| std::num::NonZeroU64::new(n).unwrap();
+        assert_eq!(
+            JournalConfig::default().sync,
+            JournalSync::GroupCommit {
+                guarantee: Guarantee::Persisted,
+                interval_ms: nz(1_000),
+                max_unsynced_bytes: nz(1_048_576),
+            }
+        );
+    }
+
+    #[test]
+    fn every_journal_sync_spelling_parses_to_its_policy() {
+        let nz = |n: u64| std::num::NonZeroU64::new(n).unwrap();
+        assert_eq!(
+            journal("    sync:\n      kind: page_cache\n").unwrap().sync,
+            JournalSync::PageCache
+        );
+        assert_eq!(
+            journal("    sync:\n      kind: write_ahead\n      guarantee: ordered\n")
+                .unwrap()
+                .sync,
+            JournalSync::WriteAhead {
+                guarantee: Guarantee::Ordered
+            }
+        );
+        assert_eq!(
+            journal("    sync:\n      kind: group_commit\n      guarantee: handed_to_device\n      interval_ms: 250\n      max_unsynced_bytes: 65536\n")
+                .unwrap()
+                .sync,
+            JournalSync::GroupCommit {
+                guarantee: Guarantee::HandedToDevice,
+                interval_ms: nz(250),
+                max_unsynced_bytes: nz(65_536),
+            }
+        );
+        assert_eq!(
+            journal("    sync:\n      kind: group_commit\n")
+                .unwrap()
+                .sync,
+            JournalSync::default()
+        );
+    }
+
+    #[test]
+    fn the_legacy_fsync_interval_still_parses() {
+        assert_eq!(
+            journal("    fsync_interval_ms: 0\n").unwrap().sync,
+            JournalSync::WriteAhead {
+                guarantee: Guarantee::Persisted
+            }
+        );
+        assert_eq!(
+            journal("    fsync_interval_ms: 250\n").unwrap().sync,
+            JournalSync::from_legacy_interval_ms(250)
+        );
+        assert_eq!(
+            journal("    fsync_interval_ms: 250\n    sync:\n      kind: page_cache\n")
+                .unwrap()
+                .sync,
+            JournalSync::PageCache,
+            "the typed key wins over the legacy one"
+        );
+    }
+
+    #[test]
+    fn a_flush_interval_or_bound_of_zero_is_refused_at_parse_time() {
+        for bad in [
+            "    sync:\n      kind: group_commit\n      interval_ms: 0\n",
+            "    sync:\n      kind: group_commit\n      max_unsynced_bytes: 0\n",
+            "    sync:\n      kind: inline_when_due\n",
+        ] {
+            assert!(journal(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

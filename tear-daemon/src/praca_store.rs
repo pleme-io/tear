@@ -24,16 +24,17 @@
 //!
 //! ## Atomicity + durability
 //!
-//! Writes are **write-temp-then-fsync-then-rename**: the snapshot is
-//! serialised to `praca.json.tmp.<pid>` in the same directory, the temp
-//! file is `sync_all`ed, and only then `rename`d over the real path.
+//! Writes are **write-temp-then-flush-then-rename**: the snapshot is
+//! serialised to `praca.json.tmp.<pid>.<n>` (a fresh name per write) in the
+//! same directory, the temp file is flushed with the `persisted` guarantee
+//! (`makimono::sync`), and only then `rename`d over the real path.
 //! `rename(2)` within one filesystem is atomic, so a reload always sees
 //! either the old complete document or the new complete one, never a
 //! half-written `praca.json`.
 //!
-//! **The `sync_all` is load-bearing, not belt-and-braces.** Rename is
-//! atomic with respect to the *directory entry*; it says nothing about
-//! whether the temp file's bytes reached the disk. Without the fsync a
+//! **The temp file's flush is load-bearing, not belt-and-braces.** Rename
+//! is atomic with respect to the *directory entry*; it says nothing about
+//! whether the temp file's bytes reached the disk. Without the flush a
 //! crash between the write and the rename can publish a snapshot that is
 //! present, correctly named, and truncated or empty — which reloads as a
 //! parse failure of an existing file, i.e. every binding lost. This store
@@ -49,10 +50,13 @@
 //! ## Concurrency + time
 //!
 //! The daemon serves connections on many threads; the store guards the
-//! `Praca` behind a `Mutex`. Persistence is best-effort — a write
-//! failure is logged at `warn` and never blocks the session op (the
-//! operator's "open this session now" intent always wins, exactly like
-//! the audit log). Time (`now` unix-seconds) is **injected** by the
+//! `Praca` behind a `Mutex`. Persistence is best-effort and off the
+//! request thread: a mutation hands its snapshot to one debounced
+//! `makimono::DocWriter`, which writes it beside the session op rather than
+//! in front of it (PERFORMANCE R17), coalesces a burst into its last
+//! snapshot, and is settled when the daemon stops. A write failure is
+//! logged at `warn` and never blocks the session op (the operator's "open
+//! this session now" intent always wins, exactly like the audit log). Time (`now` unix-seconds) is **injected** by the
 //! caller — the store never reads the clock, mirroring the M0 substrate.
 
 use std::path::{Path, PathBuf};
@@ -75,6 +79,7 @@ struct PracaInner {
     praca: Mutex<Praca>,
     /// Where the snapshot persists.
     path: PathBuf,
+    docs: makimono::DocWriter,
 }
 
 impl PracaStore {
@@ -113,6 +118,7 @@ impl PracaStore {
             inner: Arc::new(PracaInner {
                 praca: Mutex::new(praca),
                 path,
+                docs: makimono::DocWriter::new(makimono::DEBOUNCE),
             }),
         }
     }
@@ -130,8 +136,9 @@ impl PracaStore {
         &self.inner.path
     }
 
-    /// Run `f` against the live `Praca` under the lock, then persist the
-    /// resulting snapshot atomically. Returns whatever `f` returns.
+    /// Run `f` against the live `Praca` under the lock, then hand the
+    /// resulting snapshot to the store's writer. Returns whatever `f`
+    /// returns; [`PracaStore::settle`] waits until the snapshot is on disk.
     ///
     /// This is the one mutate-then-persist chokepoint — every lifecycle
     /// hook routes through it, so a mutation that isn't persisted is
@@ -142,7 +149,7 @@ impl PracaStore {
         let out = f(&mut guard);
         let snap = guard.to_snapshot();
         drop(guard);
-        if let Err(e) = persist_snapshot(&self.inner.path, &snap) {
+        if let Err(e) = persist_snapshot(&self.inner.docs, &self.inner.path, &snap) {
             warn!(
                 path = %self.inner.path.display(),
                 error = %e,
@@ -150,6 +157,10 @@ impl PracaStore {
             );
         }
         out
+    }
+
+    pub fn settle(&self) {
+        self.inner.docs.settle();
     }
 
     /// Borrow the live `Praca` read-only under the lock and return
@@ -223,16 +234,18 @@ fn load_snapshot(path: &Path) -> std::io::Result<Option<PracaSnapshot>> {
     Ok(Some(snap))
 }
 
-/// Serialise `snap` to `path` atomically and durably — the one
-/// write-temp → `sync_all` → rename implementation in this workspace,
-/// `makimono::atomic`, which the durable session store uses too.
-fn persist_snapshot(path: &Path, snap: &PracaSnapshot) -> std::io::Result<()> {
-    makimono::atomic::write_json(path, snap)
-}
-
-#[cfg(test)]
-fn tmp_path(path: &Path) -> PathBuf {
-    makimono::atomic::tmp_path(path)
+/// Hand `snap` to the store's writer, which lands it atomically and durably
+/// through the one write-temp → flush → rename implementation in this
+/// workspace, `makimono::atomic`, which the durable session store uses too.
+fn persist_snapshot(
+    docs: &makimono::DocWriter,
+    path: &Path,
+    snap: &PracaSnapshot,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        makimono::atomic::create_private_dir(parent)?;
+    }
+    docs.put_json(path.to_path_buf(), snap, makimono::atomic::Publish::Rename)
 }
 
 #[cfg(test)]
@@ -292,6 +305,7 @@ mod tests {
                     .bind(PathBuf::from("/code/pleme-io/mado"), sid("tide"));
                 p.record_visit(sid("tide"), 1_999);
             });
+            store.settle();
             assert!(path.exists(), "mutate must persist the file");
         }
 
@@ -369,10 +383,10 @@ mod tests {
         // is now unlikely rather than detectable. Detectable needs the BLAKE3
         // frame from izumi's `atomic_write_framed`, and a test that can only
         // be written once the frame exists to check.
+        store.settle();
         assert!(path.exists());
-        let tmp = tmp_path(&path);
         assert!(
-            !tmp.exists(),
+            makimono::atomic::temps_of(&path).is_empty(),
             "temp file must be renamed away, not left behind"
         );
         let text = std::fs::read_to_string(&path).unwrap();
@@ -394,6 +408,7 @@ mod tests {
         store.mutate(|p| {
             p.binding.bind(PathBuf::from("/recover"), sid("r"));
         });
+        store.settle();
         let reloaded = PracaStore::open(path.clone());
         reloaded.with(|p| {
             assert_eq!(

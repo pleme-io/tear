@@ -71,7 +71,7 @@ pub fn durable_from_config(
         bounds: JournalBounds {
             max_bytes: j.max_bytes_per_pane,
             segment_bytes: j.segment_bytes,
-            fsync_interval_ms: j.fsync_interval_ms,
+            sync: j.sync,
         },
         authority,
     }))
@@ -137,6 +137,7 @@ mod tests {
         assert_eq!(d.program.program, PathBuf::from("/opt/tear"));
         assert_eq!(d.program.prefix, vec!["hold".to_string()]);
         assert_eq!(d.bounds.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(d.bounds.sync, makimono::JournalSync::default());
         assert!(d.authority.is_declared());
         let _ = std::fs::remove_dir_all(root);
     }

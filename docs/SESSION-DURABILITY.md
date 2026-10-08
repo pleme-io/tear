@@ -13,7 +13,8 @@
 > §3.3's re-adoption reads a checkpoint plus the journal tail instead of
 > replaying from offset 0, behind a grid-equality gate (R27). The journal
 > keeps its guarantee, flushed beside delivery rather than in front of it
-> (R17). Each section changes when its rung lands.
+> (R17). Each section changes when its rung lands; §3.3's flush placement
+> and §4's `journal.sync` changed with R17 (2026-10-08).
 
 ## 0. The destination
 
@@ -114,7 +115,7 @@ restarting the holders, so the holder↔daemon protocol is versioned
 
 ```
 $XDG_STATE_HOME/tear/sessions/<guid>/
-  session.json            SessionDefinition + layout + name, atomic (tmp+fsync+rename)
+  session.json            SessionDefinition + layout + name, atomic (tmp + flush + rename + directory flush)
   panes/<slot>/
     meta.json             spawn spec, last cwd, last title, holder pid, geometry
     seg-000041.raw        raw PTY output, append-only
@@ -128,8 +129,34 @@ $XDG_STATE_HOME/tear/sessions/<guid>/
 * **Bounded:** segments of 4 MiB, oldest evicted past `max_bytes` (default
   64 MiB per pane) — the unbounded-scrollback incident (90 GB) is the reason
   the bound is not optional.
-* **fsync cadence:** every 1 s or 1 MiB, whichever first. A crash loses at most
-  that window of *display history*; it never loses the session.
+* **Flushes run beside delivery, under `journal.sync`.** The holder forwards a
+  read to the daemon, then appends it to the page cache, then marks the
+  journal dirty; a syncer thread parks until the journal is dirty and
+  group-commits outside every lock. Rotation hands the closed segment's flush
+  to the syncer and eviction unlinks there, never on the PTY pump. The policy
+  is typed by what it promises: `group_commit{guarantee, interval_ms,
+  max_unsynced_bytes}` (the default: `persisted`, 1 s, 1 MiB — a crash loses
+  at most that window of *display history*, never the session),
+  `write_ahead{guarantee}` (flushed before the read is forwarded: durable
+  before visible, at a flush per read), or `page_cache` (never flushed).
+  `persisted` is `F_FULLFSYNC` on macOS and `fdatasync` on Linux; `ordered`
+  is `F_BARRIERFSYNC` on macOS and, with no ordering-only primitive there,
+  `fdatasync` on Linux (logged once); `handed_to_device` is macOS `fsync(2)`
+  and Linux `fdatasync`. Until R17 the flush ran inline in `append`, under
+  the holder lock and before forwarding — every second of output and at every
+  4 MiB rotation — which is what made echoes spike once a second
+  (PERFORMANCE.md R17).
+* **Documents.** A tombstone is written on the caller's thread and its
+  directory is flushed after the rename, so a crash cannot drop the ending of
+  a session a human ended; `session.json` gets the same directory flush. The
+  daemon's session documents, pane metas and praça snapshot go through one
+  debounced writer off the request threads (50 ms), which never recreates a
+  session directory that was archived meanwhile and writes nothing once the
+  daemon has lost the store's lease; `DaemonHandle::stop` settles it. A
+  revival's meta update goes through the same writer, and a write that fails
+  is retried by the next persistence pass. A daemon that takes the store over
+  reads only documents that have landed, so a session its predecessor created
+  inside the debounce is not adopted.
 * **cwd:** tracked from OSC 7 in the stream, which the daemon's persister
   writes into `meta.json` (`last_cwd`), AND — on Linux only — polled from the
   child every 2 s by the holder (`/proc/<pid>/cwd`) into the pane's `cwd`
@@ -197,7 +224,13 @@ sessions:
   journal:
     max_bytes_per_pane: 67108864
     segment_bytes: 4194304
-    fsync_interval_ms: 1000
+    sync:                     # group_commit (default) | write_ahead | page_cache
+      kind: group_commit
+      guarantee: persisted    # persisted | ordered | handed_to_device
+      interval_ms: 1000       # NonZero: 0 does not parse
+      max_unsynced_bytes: 1048576
+    # fsync_interval_ms: 1000 # the legacy key still parses: 0 → write_ahead{persisted},
+    #                         # N → group_commit{persisted, N ms, 1 MiB}; `sync` wins
   store_dir: null             # default $XDG_STATE_HOME/tear/makimono
   holder_program: null        # default: this tear binary, `tear hold`
 ```
@@ -284,5 +317,8 @@ untouched, and the fleet turns both on together through the
   silently, and a re-attach on EOF would have turned the pair into a
   livelock.
 - **cwd.** OSC 7 from the grid is persisted by the daemon; the holder also
-  polls `/proc/<pid>/cwd` on Linux. macOS has no unsafe-free poll yet, so a
-  macOS shell that never emits OSC 7 resurrects in its spawn directory.
+  polls `/proc/<pid>/cwd` on Linux, on its own 2 s timer since R17 removed
+  the 250 ms tick that also flushed (PERFORMANCE.md R18 moves the poll onto
+  the syncer's wake). macOS has no unsafe-free poll yet, so a macOS shell
+  that never emits OSC 7 resurrects in its spawn directory, and a macOS
+  holder has no timer at all.

@@ -381,6 +381,19 @@ fn two_daemons_on_one_store_leave_each_pane_one_authority_and_the_loser_ends_not
     )
     .unwrap();
     assert!(screen_has(&c1, pane, "tick-"));
+    let doc = place
+        .store()
+        .join("sessions")
+        .join(sid.to_string())
+        .join("session.json");
+    let until = Instant::now() + WAIT;
+    while !doc.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        doc.exists(),
+        "the session document landed before a second daemon read the store"
+    );
 
     std::fs::create_dir_all(place.root.join("b")).unwrap();
     let second_socket = place.root.join("b").join("tear.sock");

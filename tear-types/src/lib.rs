@@ -53,6 +53,7 @@ pub mod geometry;
 pub mod graphics;
 pub mod host_role;
 pub mod id;
+pub mod journal_sync;
 pub mod keybind;
 pub mod layout;
 pub mod live;

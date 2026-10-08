@@ -17,6 +17,7 @@ crate::closed_vocabulary! {
         ArrayEncoder => "array-encoder",
         ReplayModesUnadvertised => "replay-modes-unadvertised",
         ModelessReplay => "modeless-replay",
+        InlineFlush => "inline-flush",
     }
 }
 
@@ -28,6 +29,7 @@ crate::closed_vocabulary! {
         JournalSyncs => "journal-syncs",
         JournalSyncsInAppend => "journal-syncs-in-append",
         JournalUnlinksInAppend => "journal-unlinks-in-append",
+        JournalUnlinks => "journal-unlinks",
         HolderSinksMuted => "holder-sinks-muted",
         HolderSinksShut => "holder-sinks-shut",
         HolderAttaches => "holder-attaches",

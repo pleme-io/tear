@@ -79,6 +79,7 @@ pub fn revival(dir: &Path) -> Revival {
             ("PS1".into(), "$ ".into()),
             ("TERM".into(), "dumb".into()),
         ],
+        store: Store::open(dir.join("store")).unwrap(),
     }
 }
 

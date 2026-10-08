@@ -9,12 +9,13 @@ use crate::floor::{self, Plan, Suite};
 use crate::harness::cases::{self, AfterStall};
 use crate::harness::daemon::Daemon;
 use crate::harness::daemon::Options;
+use crate::harness::journal;
 use crate::harness::rig::Rig;
 use crate::harness::window::{self, PaneFate, WindowOptions, WindowRun};
 use crate::harness::{Harness, Tag, arm_client, isolated_rig_with, procs};
 use crate::matrix::{
     Band, Budget, Case, Cell, Control, Floor, Handover, Input, JournalSync, Metric, Remote,
-    Variant, WINDOW_CELLS, cells,
+    Variant, WINDOW_CELLS, WRITE_AHEAD, cells,
 };
 use crate::receipt::{RUNS, Sample, Unit};
 use crate::verdict::{
@@ -167,6 +168,16 @@ pub fn control_run(
     spec: &ControlSpec,
     run: impl FnOnce(&Daemon, &Rig) -> io::Result<Vec<(Cell, f64)>>,
 ) -> (ControlRun, String) {
+    control_run_against(h, bands, spec, (&FloorSet::default(), &Ok(())), run)
+}
+
+pub fn control_run_against(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    spec: &ControlSpec,
+    (floors, quiet): (&FloorSet, &Result<(), String>),
+    run: impl FnOnce(&Daemon, &Rig) -> io::Result<Vec<(Cell, f64)>>,
+) -> (ControlRun, String) {
     let control = spec.control;
     if !cfg!(feature = "bench-probes") {
         return (
@@ -195,7 +206,7 @@ pub fn control_run(
             "the daemon wrote no probe dump: its build has no bench-probes, so the fault was never armed".into(),
         );
     }
-    let mut floors = FloorSet::default();
+    let mut floors = floors.clone();
     let collected = h.collected();
     for f in Floor::ALL {
         let bench = format!("control:{}:floor:{}", control.name(), f.name());
@@ -207,7 +218,7 @@ pub fn control_run(
                 .map(|s| s.value),
         );
     }
-    grade_control(control, &values, &floors, &Ok(()))
+    grade_control(control, &values, &floors, quiet)
 }
 
 #[must_use]
@@ -222,7 +233,7 @@ pub fn grade_control(
     for cell in crate::matrix::red_set(control) {
         let budget = cell.budget();
         let pre = Preconditions {
-            quiet: if matches!(budget, Budget::Floor { .. }) {
+            quiet: if budget.is_timing() {
                 quiet.clone()
             } else {
                 Ok(())
@@ -236,7 +247,7 @@ pub fn grade_control(
             .map(|(_, v)| *v)
             .collect();
         match (derive(budget, &of_cell, floors, &pre), budget) {
-            (Verdict::Blind { reason }, Budget::Floor { .. }) => unproven.push(format!(
+            (Verdict::Blind { reason }, b) if b.is_timing() => unproven.push(format!(
                 "{} read blind with {} on: {reason}",
                 cell.name(),
                 control.name()
@@ -359,6 +370,131 @@ pub fn wire_controls(h: &Harness, bands: &mut Vec<String>) -> Vec<(Control, Cont
     });
     out.push((control, run, detail));
     out
+}
+
+pub fn flushes(h: &Harness, bands: &mut Vec<String>) -> io::Result<()> {
+    with_daemon(h, Variant::HELD, "gate-flushes", bands, |d, rig| {
+        journal::flushes(h, d, rig, true, Tag::Cells).map(drop)
+    })
+}
+
+pub fn inline_flush_control(h: &Harness, bands: &mut Vec<String>) -> (ControlRun, String) {
+    let control = Control::InlineFlush;
+    let spec = ControlSpec {
+        control,
+        variant: Variant::HELD,
+        opts: Options::default(),
+        daemon: &[Control::InlineFlush],
+        client: &[],
+    };
+    control_run(h, bands, &spec, |d, rig| {
+        let series =
+            cases::series_tagged(h, rig, 15, Duration::from_millis(10), Tag::Control(control))?;
+        let f = journal::flushes(h, d, rig, true, Tag::Control(control))?;
+        Ok(vec![
+            (
+                Cell::new(Case::C4, Metric::Periodic),
+                series.gaps_at_one_hertz().0 as f64,
+            ),
+            (
+                Cell::new(Case::C4, Metric::Flushes),
+                f.on_the_byte_path() as f64,
+            ),
+        ])
+    })
+}
+
+pub fn write_ahead_control(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    floors: &FloorSet,
+    quiet: &Result<(), String>,
+) -> (ControlRun, String) {
+    let control = Control::JournalWriteAhead;
+    let variant = Variant {
+        journal: WRITE_AHEAD,
+        ..Variant::HELD
+    };
+    let spec = ControlSpec {
+        control,
+        variant,
+        opts: Options::default(),
+        daemon: &[],
+        client: &[],
+    };
+    let tag = Tag::Control(control);
+    let hop = journal::hop(h, &[variant], journal::PAUSE_KEYS, tag);
+    control_run_against(h, bands, &spec, (floors, quiet), |d, rig| {
+        let series = cases::series_tagged(h, rig, 15, Duration::from_millis(10), tag)?;
+        let pause = journal::pause(h, &[rig], journal::PAUSE_KEYS, tag)?.concat();
+        let f = journal::flushes(h, d, rig, false, tag)?;
+        let mut out = vec![
+            (
+                Cell::new(Case::C4, Metric::Spikes),
+                series.spikes().len() as f64,
+            ),
+            (
+                Cell::new(Case::C4, Metric::Flushes),
+                f.on_the_byte_path() as f64,
+            ),
+        ];
+        out.extend(
+            pause
+                .into_iter()
+                .map(|v| (Cell::new(Case::C4, Metric::EchoPause), v)),
+        );
+        out.extend(
+            hop?.concat()
+                .into_iter()
+                .map(|v| (Cell::new(Case::C4, Metric::EchoPauseHop), v)),
+        );
+        Ok(out)
+    })
+}
+
+pub fn journal_timing(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    quiet: &Result<(), String>,
+) -> (ControlRun, String) {
+    let page_cache = Variant {
+        journal: JournalSync::PageCache,
+        ..Variant::HELD
+    };
+    for variant in [Variant::HELD, page_cache] {
+        step(
+            h,
+            "series",
+            with_daemon(h, variant, "gate-series", bands, |_, rig| {
+                cases::series(h, rig, 15, Duration::from_millis(10)).map(drop)
+            }),
+        );
+    }
+    let mut cache_bands = Vec::new();
+    step(
+        h,
+        "pause",
+        with_daemon(h, Variant::HELD, "gate-pause", bands, |_, held| {
+            with_daemon(h, page_cache, "gate-pause", &mut cache_bands, |_, cache| {
+                journal::pause(h, &[held, cache], journal::PAUSE_KEYS, Tag::Cells).map(drop)
+            })
+        }),
+    );
+    bands.extend(cache_bands);
+    step(
+        h,
+        "hop",
+        journal::hop(
+            h,
+            &[Variant::HELD, page_cache],
+            journal::PAUSE_KEYS,
+            Tag::Cells,
+        )
+        .map(drop),
+    );
+    let mut floors = FloorSet::default();
+    same_run_floors(h, &mut floors);
+    write_ahead_control(h, bands, &floors, quiet)
 }
 
 fn report_control(h: &Harness, control: Control, run: ControlRun, detail: &str) {
@@ -864,9 +1000,11 @@ pub fn structural(
     step(h, "stall", stall(h, bands));
     step(h, "twin", twin(h, bands));
     muted_holders(h, bands);
+    step(h, "flushes", flushes(h, bands));
     let r4 = [
         (Control::MuteSink, mute_sink_control(h, bands)),
         (Control::StoreLeaseOff, store_lease_off_control(h, bands)),
+        (Control::InlineFlush, inline_flush_control(h, bands)),
     ]
     .into_iter()
     .map(|(control, (run, detail))| (control, run, detail));
@@ -892,7 +1030,11 @@ pub fn structural(
     Structural { controls, window }
 }
 
-pub fn timing(h: &Harness, bands: &mut Vec<String>) {
+pub fn timing(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    quiet: &Result<(), String>,
+) -> Vec<(Control, ControlRun, String)> {
     step(
         h,
         "codec",
@@ -924,21 +1066,6 @@ pub fn timing(h: &Harness, bands: &mut Vec<String>) {
             }),
         );
     }
-    for variant in [
-        Variant::HELD,
-        Variant {
-            journal: JournalSync::PageCache,
-            ..Variant::HELD
-        },
-    ] {
-        step(
-            h,
-            "series",
-            with_daemon(h, variant, "gate-series", bands, |_, rig| {
-                cases::series(h, rig, 15, Duration::from_millis(10)).map(drop)
-            }),
-        );
-    }
     step(
         h,
         "connect",
@@ -950,12 +1077,17 @@ pub fn timing(h: &Harness, bands: &mut Vec<String>) {
         step(h, "startup", cases::startup(h, variant, 5));
     }
     step(h, "restart", cases::restart(h, Variant::HELD, 8_388_608, 3));
+    let (run, detail) = journal_timing(h, bands, quiet);
+    report_control(h, Control::JournalWriteAhead, run, &detail);
+    vec![(Control::JournalWriteAhead, run, detail)]
 }
 
 fn same_run_floors(h: &Harness, floors: &mut FloorSet) {
     for f in [
         Floor::PlainKeyEcho,
         Floor::PageCacheSeries,
+        Floor::PageCachePause,
+        Floor::PageCacheHop,
         Floor::BoundNewSession,
     ] {
         let bench = format!("floor:{}", f.name());
@@ -1016,6 +1148,43 @@ pub fn blind_history(h: &Harness, host: Option<HostClass>) -> Vec<bool> {
         .unwrap_or_default()
 }
 
+fn grade_compat(
+    h: &Harness,
+    all: &[Sample],
+    floors: &FloorSet,
+    band: &Result<(), String>,
+) -> io::Result<Vec<(CompatCell, Verdict)>> {
+    let mut out = Vec::new();
+    for cell in compat::cells() {
+        let budget = cell.budget();
+        let peer = if holder_program(h, cell.pairing.holder).is_some() {
+            Ok(())
+        } else {
+            Err(format!(
+                "no {} holder build was given (--{}-tear-bin); `nix run .#bench` builds none yet",
+                cell.pairing.holder.name(),
+                cell.pairing.holder.name()
+            ))
+        };
+        let pre = Preconditions {
+            quiet: Ok(()),
+            peer,
+            band: band.clone(),
+            probes: Ok(()),
+            min_samples: 1,
+        };
+        let values: Vec<f64> = all
+            .iter()
+            .filter(|s| s.compat == Some(cell))
+            .map(|s| s.value)
+            .collect();
+        let v = derive(budget, &values, floors, &pre);
+        h.receipt.compat_verdict(cell, &v)?;
+        out.push((cell, v));
+    }
+    Ok(out)
+}
+
 pub fn run(h: &Harness, tier: Tier, host: Option<HostClass>, scale: u64) -> io::Result<Outcome> {
     h.receipt.fact("tier", tier.name())?;
     h.receipt
@@ -1043,13 +1212,16 @@ pub fn run(h: &Harness, tier: Tier, host: Option<HostClass>, scale: u64) -> io::
         },
     )?;
     let mut bands = Vec::new();
-    let Structural { controls, window } = if matches!(tier, Tier::Structural | Tier::All) {
+    let Structural {
+        mut controls,
+        window,
+    } = if matches!(tier, Tier::Structural | Tier::All) {
         structural(h, &mut bands, &floors, &quiet)
     } else {
         Structural::skipped()
     };
     if matches!(tier, Tier::Timing | Tier::All) {
-        timing(h, &mut bands);
+        controls.extend(timing(h, &mut bands, &quiet));
     }
     same_run_floors(h, &mut floors);
     let band = if bands.is_empty() {
@@ -1062,7 +1234,7 @@ pub fn run(h: &Harness, tier: Tier, host: Option<HostClass>, scale: u64) -> io::
     for cell in cells() {
         let budget = cell.budget();
         let pre = Preconditions {
-            quiet: if matches!(budget, Budget::Floor { .. }) {
+            quiet: if budget.is_timing() {
                 quiet.clone()
             } else {
                 Ok(())
@@ -1076,34 +1248,7 @@ pub fn run(h: &Harness, tier: Tier, host: Option<HostClass>, scale: u64) -> io::
         h.receipt.verdict(cell, &v)?;
         verdicts.push((cell, v));
     }
-    let mut compat_verdicts = Vec::new();
-    for cell in compat::cells() {
-        let budget = cell.budget();
-        let peer = if holder_program(h, cell.pairing.holder).is_some() {
-            Ok(())
-        } else {
-            Err(format!(
-                "no {} holder build was given (--{}-tear-bin); `nix run .#bench` builds none yet",
-                cell.pairing.holder.name(),
-                cell.pairing.holder.name()
-            ))
-        };
-        let pre = Preconditions {
-            quiet: Ok(()),
-            peer,
-            band: band.clone(),
-            probes: Ok(()),
-            min_samples: 1,
-        };
-        let values: Vec<f64> = all
-            .iter()
-            .filter(|s| s.compat == Some(cell))
-            .map(|s| s.value)
-            .collect();
-        let v = derive(budget, &values, &floors, &pre);
-        h.receipt.compat_verdict(cell, &v)?;
-        compat_verdicts.push((cell, v));
-    }
+    let compat_verdicts = grade_compat(h, &all, &floors, &band)?;
     h.receipt.flush()?;
     let mut history = blind_history(h, host);
     if history.is_empty() {
@@ -1218,6 +1363,9 @@ fn budget_json(b: Budget) -> serde_json::Value {
         Budget::Count { max } => serde_json::json!({"count_max": max}),
         Budget::Bytes { max } => serde_json::json!({"bytes_max": max}),
         Budget::Exactly { n } => serde_json::json!({"exactly": n}),
+        Budget::Relative { floor, k, at_least } => {
+            serde_json::json!({"relative_to": floor.name(), "k": k, "at_least": at_least})
+        }
         Budget::NotApplicable { why } => serde_json::json!({"not_applicable": why}),
         Budget::Pending {
             rung,

@@ -108,6 +108,8 @@ impl InProcess {
     pub fn enable_durability(&self, durable: Option<Durable>) {
         let enabling = durable.is_some();
         if let Some(d) = &durable {
+            let authority = d.authority.clone();
+            d.store.gate_writes(move || authority.require().is_ok());
             let incarnation = d.authority.incarnation();
             let slot = Arc::downgrade(&self.durable);
             let ptys = Arc::downgrade(&self.ptys);
@@ -237,7 +239,7 @@ impl InProcess {
             overrides: plan.overrides.clone(),
             resurrections: 0,
         };
-        pane_dir.write_meta(&meta)?;
+        durable.store.defer_meta(&pane_dir, &meta)?;
         let revival = Revival {
             program: durable.program.clone(),
             args: HoldArgs {
@@ -252,6 +254,7 @@ impl InProcess {
                 args: plan.args.to_vec(),
             },
             env: plan.env.clone(),
+            store: durable.store.clone(),
         };
         let (on_bytes, on_exit) = self.pane_callbacks(plan.pane_id, grid, None);
         HeldPty::launch(revival, &durable.authority, on_bytes, on_exit)
@@ -266,7 +269,7 @@ impl InProcess {
         }
         let session = self.registry.read().sessions.get(&sid).cloned();
         if let Some(s) = session {
-            if let Err(e) = durable.store.session(sid).write_doc(&s) {
+            if let Err(e) = durable.store.defer_doc(&durable.store.session(sid), &s) {
                 warn!(session = %sid, error = %e, "tear-core: session document write failed");
             }
         }
@@ -364,8 +367,9 @@ impl InProcess {
         let mut ended: Vec<PaneId> = Vec::new();
         for (pid, pane) in &session.panes {
             let pd = dir.pane(*pid);
-            let meta = pd
-                .read_meta()
+            let meta = d
+                .store
+                .read_meta(&pd)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| d.synth_meta(pane));
@@ -456,6 +460,7 @@ impl InProcess {
                 args: meta.args.clone(),
             },
             env: env.clone(),
+            store: d.store.clone(),
         };
         let held = if revive {
             None
@@ -473,7 +478,7 @@ impl InProcess {
                 d.authority.require()?;
                 meta.resurrections += 1;
                 meta.holder_socket = d.socket_for(pid);
-                pd.write_meta(&meta)?;
+                d.store.defer_meta(&pd, &meta)?;
                 let (on_bytes, on_exit) = self.pane_callbacks(pid, &grid, None);
                 HeldPty::launch(revival_for(&meta, true), &d.authority, on_bytes, on_exit)?
             }
@@ -494,13 +499,16 @@ fn release_held(
     ptys: &Mutex<BTreeMap<PaneId, PaneIo>>,
     when: Release,
 ) -> usize {
-    {
+    let released = {
         let mut durable = slot.write();
         let lost = durable.as_ref().map(|d| d.authority.is_lost());
         match (lost, when) {
             (None, _) | (Some(false), Release::OnlyIfLost) => return 0,
-            (Some(_), _) => *durable = None,
+            (Some(_), _) => durable.take(),
         }
+    };
+    if let Some(d) = released {
+        d.store.settle();
     }
     let held: Vec<PaneIo> = {
         let mut ptys = ptys.lock();
@@ -527,6 +535,10 @@ fn persist_pass(
     if d.authority.is_lost() {
         return;
     }
+    if d.store.take_write_failures() > 0 {
+        docs.clear();
+        metas.clear();
+    }
     let sessions: Vec<TearSession> = registry.read().sessions.values().cloned().collect();
     let live: HashSet<SessionId> = sessions.iter().map(|s| s.id).collect();
     let mut live_panes: HashSet<PaneId> = HashSet::new();
@@ -534,7 +546,7 @@ fn persist_pass(
         let dir = d.store.session(s.id);
         if let Ok(json) = serde_json::to_vec(s) {
             let h = blake3::hash(&json);
-            if docs.get(&s.id) != Some(&h) && dir.write_doc(s).is_ok() {
+            if docs.get(&s.id) != Some(&h) && d.store.defer_doc(&dir, s).is_ok() {
                 docs.insert(s.id, h);
             }
         }
@@ -553,8 +565,9 @@ fn persist_pass(
                 continue;
             }
             let pd = dir.pane(*pid);
-            let mut meta = pd
-                .read_meta()
+            let mut meta = d
+                .store
+                .read_meta(&pd)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| d.synth_meta(pane));
@@ -563,7 +576,7 @@ fn persist_pass(
             }
             meta.title.clone_from(&pane.title);
             meta.size = pane.size_cells;
-            if pd.create().is_ok() && pd.write_meta(&meta).is_ok() {
+            if d.store.defer_meta(&pd, &meta).is_ok() {
                 metas.insert(*pid, key);
             }
         }

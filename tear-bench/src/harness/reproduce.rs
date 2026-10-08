@@ -93,17 +93,34 @@ pub fn allocations(h: &Harness) -> io::Result<Check> {
 }
 
 pub fn held_spikes(h: &Harness, secs: u64) -> io::Result<Check> {
+    if !cfg!(feature = "bench-probes") {
+        return Err(io::Error::other(
+            "since R17 the 2026-10-07 held spikes reproduce only through their fault double (inline-flush in the holder), and this tearbench has no bench-probes",
+        ));
+    }
     let period = Duration::from_millis(10);
     let mut runs = Vec::new();
-    for variant in [
-        Variant::HELD,
-        Variant {
-            journal: JournalSync::PageCache,
-            ..Variant::HELD
-        },
+    for (variant, faults, tag) in [
+        (
+            Variant::HELD,
+            Control::InlineFlush.name(),
+            Tag::Control(Control::InlineFlush),
+        ),
+        (
+            Variant {
+                journal: JournalSync::PageCache,
+                ..Variant::HELD
+            },
+            "",
+            Tag::Cells,
+        ),
     ] {
-        let (mut d, rig) = isolated_rig(h, variant, "reproduce-series")?;
-        let r = cases::series(h, &rig, secs, period);
+        let opts = Options {
+            faults: Some(faults.to_string()),
+            ..Options::default()
+        };
+        let (mut d, rig) = isolated_rig_with(h, variant, "reproduce-series", &opts)?;
+        let r = cases::series_tagged(h, &rig, secs, period, tag);
         rig.kill_all();
         drop(rig);
         d.stop(h);
@@ -135,7 +152,7 @@ pub fn held_spikes(h: &Harness, secs: u64) -> io::Result<Check> {
         )),
     );
     Ok(Check {
-        name: "the ~1 Hz held echo spikes",
+        name: "the ~1 Hz held echo spikes, on the pre-R17 holder's fault double",
         receipt: "§2 C4: 24 and 19 of 1,500 echoes over 3 ms; 10 of 23 and 12 of 18 inter-spike gaps at 990–1,040 ms (H-c)",
         expected: "red by R17's gate (an inter-spike gap at 990–1,040 ms, or spikes over max(4, 2× the page-cache control)) and periodic at 1 s (more spike pairs 990–1,040 ms apart than 1,490–1,540 ms apart, and than the control at 1 s)".to_string(),
         measured: format!(

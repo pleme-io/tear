@@ -1,22 +1,27 @@
 use std::collections::BTreeSet;
 
 use tear_bench::matrix::{
-    Budget, Case, Cell, Control, ControlKind, Floor, Handover, Input, LANDED, Metric, Remote, Rung,
-    Stat, Variant, WINDOW_CELLS, cells, durability_of, durability_row, host_role_row, red_set, row,
-    transport_row,
+    Budget, Case, Cell, Control, ControlKind, Floor, Handover, Input, JournalSync, LANDED, Metric,
+    Remote, Rung, Stat, Variant, WINDOW_CELLS, cells, durability_of, durability_row, host_role_row,
+    red_set, row, transport_row,
 };
 use tear_bench::verdict::{FloorSet, Preconditions, Verdict, derive};
 use tear_client::Transport;
 use tear_config::SessionDurability;
 use tear_types::{Durability, HostRole};
 
-const PENDING_CELLS: usize = 54;
+const PENDING_CELLS: usize = 50;
 const BUDGETED_CELLS: &[(Case, Metric)] = &[
     (Case::C2, Metric::WireBytes),
     (Case::C2, Metric::Encodes),
     (Case::C3, Metric::Rpcs),
     (Case::C3, Metric::Present),
     (Case::C3, Metric::Loss),
+    (Case::C4, Metric::EchoPause),
+    (Case::C4, Metric::EchoPauseHop),
+    (Case::C4, Metric::Spikes),
+    (Case::C4, Metric::Periodic),
+    (Case::C4, Metric::Flushes),
     (Case::C4, Metric::Loss),
     (Case::C6(Remote::Tcp), Metric::Loss),
     (Case::C7(Handover::Attach), Metric::Replays),
@@ -58,7 +63,8 @@ fn every_cell_is_pending_or_not_applicable_until_its_rung_lands() {
             Rung::R5,
             Rung::R6,
             Rung::R7,
-            Rung::R10
+            Rung::R10,
+            Rung::R17
         ]
     );
     let mut pending = 0;
@@ -97,6 +103,24 @@ fn every_cell_is_pending_or_not_applicable_until_its_rung_lands() {
                 k: 310.0,
             },
             (Case::C4, Metric::Loss) => Budget::Bytes { max: 0 },
+            (Case::C4, Metric::EchoPause) => Budget::Floor {
+                floor: Floor::PageCachePause,
+                stat: Stat::P50,
+                k: 1.5,
+            },
+            (Case::C4, Metric::EchoPauseHop) => Budget::Floor {
+                floor: Floor::PageCacheHop,
+                stat: Stat::P50,
+                k: 2.0,
+            },
+            (Case::C4, Metric::Periodic) | (Case::C12(Input::Keys), Metric::Rpcs) => {
+                Budget::Count { max: 1 }
+            }
+            (Case::C4, Metric::Spikes) => Budget::Relative {
+                floor: Floor::PageCacheSeries,
+                k: 2.0,
+                at_least: 4,
+            },
             (Case::C7(Handover::Readopt), Metric::Authorities)
             | (Case::C7(Handover::Attach), Metric::Replays) => Budget::Exactly { n: 1 },
             (Case::C12(Input::Keys), Metric::Key) => Budget::Floor {
@@ -104,7 +128,6 @@ fn every_cell_is_pending_or_not_applicable_until_its_rung_lands() {
                 stat: Stat::P50,
                 k: 1.25,
             },
-            (Case::C12(Input::Keys), Metric::Rpcs) => Budget::Count { max: 1 },
             (Case::C12(Input::Keys), Metric::WireBytes) => Budget::Bytes {
                 max: tear_bench::matrix::SEND_KEYS_FRAMES,
             },
@@ -182,12 +205,23 @@ fn presets_have_unique_labels_and_render_today_s_config() {
         assert_eq!(&v.label(), name);
         assert_eq!(Variant::preset(name), Some(*v));
     }
-    let held = Variant::preset("held").unwrap().config_yaml();
+    let parsed = |name: &str| {
+        let yaml = Variant::preset(name).unwrap().config_yaml();
+        let cfg: tear_config::TearConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        (yaml, cfg.sessions.journal.sync)
+    };
+    let (held, sync) = parsed("held");
     assert!(held.contains("durability: held") && held.contains("fsync_interval_ms: 1000"));
-    let page = Variant::preset("held-page-cache").unwrap().config_yaml();
-    assert!(page.contains("fsync_interval_ms: 86400000"));
-    let wa = Variant::preset("held-write-ahead").unwrap().config_yaml();
+    assert_eq!(sync, JournalSync::default());
+    let (page, sync) = parsed("held-page-cache");
+    assert!(
+        page.contains("fsync_interval_ms: 86400000"),
+        "a daemon before R17 reads this"
+    );
+    assert_eq!(sync, JournalSync::PageCache);
+    let (wa, sync) = parsed("held-write-ahead");
     assert!(wa.contains("fsync_interval_ms: 0"));
+    assert_eq!(sync, tear_bench::matrix::WRITE_AHEAD);
     assert!(!Variant::BOUND.config_yaml().contains("journal"));
 }
 
@@ -514,4 +548,79 @@ fn a_loud_host_still_grades_a_control_s_count_cells() {
     assert_eq!(run(2_042.0, 724_729.2, Ok(())).0, ControlRun::Reddened);
     assert_eq!(run(1_042.0, 724_729.2, Ok(())).0, ControlRun::Failed);
     assert_eq!(run(2_042.0, 4_175.0, Ok(())).0, ControlRun::Failed);
+}
+
+#[test]
+fn r17_s_controls_redden_its_cells_and_a_clean_journal_reads_within() {
+    use tear_bench::verdict::audit_control;
+    let c4 = |m: Metric| Cell::new(Case::C4, m);
+    assert_eq!(
+        red_set(Control::JournalWriteAhead),
+        vec![
+            c4(Metric::Spikes),
+            c4(Metric::EchoPause),
+            c4(Metric::EchoPauseHop),
+            c4(Metric::Flushes)
+        ]
+    );
+    assert_eq!(
+        red_set(Control::InlineFlush),
+        vec![c4(Metric::Periodic), c4(Metric::Flushes)]
+    );
+    assert_eq!(Control::InlineFlush.kind(), ControlKind::Fault);
+    assert_eq!(
+        Control::JournalWriteAhead.kind(),
+        ControlKind::KeptConfiguration
+    );
+    let mut floors = FloorSet::default();
+    floors.add(Floor::PageCacheSeries, [3.0]);
+    floors.add(Floor::PageCachePause, [300_000.0; 20]);
+    floors.add(Floor::PageCacheHop, [240_000.0; 20]);
+    let pre = Preconditions::met(1);
+    let at = |m: Metric, v: &[f64]| (c4(m), derive(c4(m).budget(), v, &floors, &pre));
+    let clean = [
+        at(Metric::Spikes, &[5.0]),
+        at(Metric::Periodic, &[1.0]),
+        at(Metric::EchoPause, &[310_000.0; 20]),
+        at(Metric::EchoPauseHop, &[250_000.0; 20]),
+        at(Metric::Flushes, &[0.0]),
+    ];
+    for (cell, v) in &clean {
+        assert!(
+            matches!(v, Verdict::Within { .. }),
+            "{}: {v:?}",
+            cell.name()
+        );
+    }
+    let ahead = [
+        at(Metric::Spikes, &[1_500.0]),
+        at(Metric::EchoPause, &[5_200_000.0; 20]),
+        at(Metric::EchoPauseHop, &[4_900_000.0; 20]),
+        at(Metric::Flushes, &[301.0]),
+    ];
+    assert!(audit_control(Control::JournalWriteAhead, &ahead).is_ok());
+    assert!(audit_control(Control::JournalWriteAhead, &clean).is_err());
+    let inline = [at(Metric::Periodic, &[7.0]), at(Metric::Flushes, &[19.0])];
+    assert!(audit_control(Control::InlineFlush, &inline).is_ok());
+    assert!(audit_control(Control::InlineFlush, &clean).is_err());
+}
+
+#[test]
+fn every_journal_policy_maps_onto_a_row_and_a_label() {
+    use tear_bench::matrix::{Guarantee, journal_label, journal_variant_label};
+    let nz = |n: u64| std::num::NonZeroU64::new(n).unwrap();
+    let mut labels = BTreeSet::new();
+    let mut policies = vec![JournalSync::PageCache];
+    for g in Guarantee::ALL {
+        policies.push(JournalSync::WriteAhead { guarantee: g });
+        policies.push(JournalSync::GroupCommit {
+            guarantee: g,
+            interval_ms: nz(1_000),
+            max_unsynced_bytes: nz(1 << 20),
+        });
+    }
+    for p in &policies {
+        assert!(!journal_label(*p).is_empty());
+        assert!(labels.insert(journal_variant_label(*p)), "{p:?}");
+    }
 }

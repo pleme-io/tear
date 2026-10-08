@@ -26,6 +26,7 @@ bench-probes = [
     "tear-core/bench-probes",
     "tear-client/bench-probes",
     "makimono/bench-probes",
+    "tamotsu/bench-probes",
 ]
 
 [dependencies]
@@ -45,8 +46,9 @@ serde_bytes = { workspace = true }
 ciborium = { workspace = true }
 nix = { workspace = true, features = ["fs", "process", "signal", "term", "socket", "time"] }
 libc = "0.2"
+tamotsu = { workspace = true }
 
 [dev-dependencies]
 trybuild = "1"
-tamotsu = { workspace = true }
 blake3 = { workspace = true }
+serde_yaml_ng = { workspace = true }

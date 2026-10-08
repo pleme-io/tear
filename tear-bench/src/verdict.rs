@@ -247,6 +247,15 @@ pub fn derive(budget: Budget, samples: &[f64], floors: &FloorSet, pre: &Precondi
             let worst = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             (worst, max as f64)
         }
+        Budget::Relative { floor, k, at_least } => {
+            let Some(base) = floors.stat(floor, Stat::P50) else {
+                return Verdict::Blind {
+                    reason: format!("floor {} was not measured in this run", floor.name()),
+                };
+            };
+            let worst = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (worst, (k * base).max(at_least as f64))
+        }
         Budget::Exactly { n: want } => {
             let want = want as f64;
             let worst = finite.iter().copied().fold(want, |w, x| {
@@ -305,6 +314,14 @@ pub fn reddened(budget: Budget, v: &Verdict) -> Result<(), String> {
             Err(format!(
                 "over by less than the noise band: {value:.0} against {limit:.0} × {}",
                 noise_band(stat)
+            ))
+        }
+        (Verdict::Over { value, limit, .. }, Budget::Relative { .. })
+            if *value < limit * noise_band(Stat::P50) =>
+        {
+            Err(format!(
+                "over by less than the noise band: {value:.0} against {limit:.0} × {}",
+                noise_band(Stat::P50)
             ))
         }
         (Verdict::Over { .. }, _) => Ok(()),
@@ -514,9 +531,38 @@ mod tests {
             limit: 0.0,
         };
         assert!(audit_control(Control::MuteSink, &[(cell, over.clone())]).is_ok());
-        let stray = Cell::new(Case::C4, Metric::Flushes);
+        let stray = Cell::new(Case::C9, Metric::Frames);
         assert!(matches!(stray.budget(), Budget::Pending { .. }));
         assert!(audit_control(Control::MuteSink, &[(cell, over.clone()), (stray, over)]).is_ok());
+    }
+
+    #[test]
+    fn a_relative_count_is_graded_against_twice_its_control_and_never_below_its_floor() {
+        let b = Budget::Relative {
+            floor: Floor::PageCacheSeries,
+            k: 2.0,
+            at_least: 4,
+        };
+        let pre = Preconditions::met(1);
+        let mut quiet = FloorSet::default();
+        quiet.add(Floor::PageCacheSeries, [1.0]);
+        assert!(
+            matches!(derive(b, &[4.0], &quiet, &pre), Verdict::Within { limit, .. } if (limit - 4.0).abs() < f64::EPSILON)
+        );
+        assert!(derive(b, &[5.0], &quiet, &pre).is_red());
+        let mut loud = FloorSet::default();
+        loud.add(Floor::PageCacheSeries, [30.0]);
+        assert!(
+            matches!(derive(b, &[60.0], &loud, &pre), Verdict::Within { limit, .. } if (limit - 60.0).abs() < f64::EPSILON)
+        );
+        assert!(derive(b, &[61.0], &loud, &pre).is_red());
+        assert!(matches!(
+            derive(b, &[1.0], &FloorSet::default(), &pre),
+            Verdict::Blind { .. }
+        ));
+        let over = derive(b, &[80.0], &loud, &pre);
+        assert!(reddened(b, &over).is_err(), "inside the noise band");
+        assert!(reddened(b, &derive(b, &[1_500.0], &loud, &pre)).is_ok());
     }
 
     #[test]

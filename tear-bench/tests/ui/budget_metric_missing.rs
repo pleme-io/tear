@@ -17,6 +17,7 @@ fn main() {
         new_session: N,
         restart: N,
         spikes: N,
+        periodic: N,
         paste: N,
         observer: N,
         resize: N,

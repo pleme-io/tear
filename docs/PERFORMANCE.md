@@ -864,11 +864,12 @@ negative control is a fault injector compiled only for tests (§6).
   twice the same run's `page_cache` series, whose flush-free relatives read
   1–2 (H-c); held flood ≥ the no-flush variant's 56.5 MiB/s (H-d); holder
   timer wakeups 4.5/s by the code (a 250 ms tick plus a 2 s cwd poll; L
-  measured 2.8 context switches/s) → 0 (S); held `NewSession` sheds two or
+  measured 2.8 context switches/s) → 0 on macOS and 0.5/s on Linux, whose
+  cwd poll keeps its own timer until R18 (S); held `NewSession` sheds two or
   three synchronous flushes, ~7.5–12.6 ms (F-c, S).
 - **Gate:** the held typing series shows no inter-spike gaps at 990–1,040 ms,
-  echoes over 3 ms at most max(4, 2× the same run's `page_cache` series), and
-  p90 ≤1.5× that series; pause-then-key over the full chain p50 ≤1.5× the same
+  echoes over 3 ms at most max(4, 2× the same run's `page_cache` series);
+  pause-then-key over the full chain p50 ≤1.5× the same
   run's `page_cache` variant; a pump-thread counter reads 0 flushes and 0
   unlinks; a NixOS VM test resets the guest mid-flood (`machine.crash()`):
   loss is at most the interval under `persisted` and exceeds it under a
@@ -882,6 +883,169 @@ negative control is a fault injector compiled only for tests (§6).
   state; `write_ahead{persisted}` (durable before visible) is the stricter
   good state and the negative control; the legacy key still parses. Holders
   spawned before R17 keep inline flushes until their shell exits.
+- **As built (2026-10-08).** makimono's `Journal` keeps the write path; a
+  `Syncer` (`syncer.rs`), one thread per journal started at its first need,
+  parks on a condition variable until the journal is dirty, a closed segment
+  or an evicted path is handed to it, or a commit is asked, and flushes outside
+  every lock. `group_commit` flushes at `interval_ms` after the first dirty
+  byte or as soon as `max_unsynced_bytes` are unsynced, whichever first, and
+  parks again when clean: two wakes a second while output flows, none at idle.
+  Rotation hands the syncer the closed segment and a flush of the journal's
+  directory, so the new segment's entry is persisted too; eviction hands it
+  the unlink. `write_ahead` flushes in `append`, and a rotation's directory
+  there too, before the holder forwards; `page_cache` never flushes, and its
+  evictions still unlink on the syncer. `Journal::commit` waits for a flush
+  of everything appended so far under the policy (the holder's exit, a
+  resurrection's banner). Every flush goes through `makimono::sync`, the one
+  seam — `F_FULLFSYNC`, `F_BARRIERFSYNC` and `fsync(2)` through nix's safe
+  `fcntl`/`fsync`, `fdatasync` elsewhere, a once-logged fallback to
+  `fsync(2)` where a filesystem refuses `F_FULLFSYNC` — and
+  `tear-bench/tests/flush_seam.rs` refuses std's `sync_data`/`sync_all`,
+  nix's `fsync`/`fdatasync` and the `F_FULLFSYNC`/`F_BARRIERFSYNC`
+  arguments anywhere else in makimono and tamotsu (red against v0.1.39:
+  `atomic.rs` and `journal.rs`), and any unlink in `journal.rs` or
+  `syncer.rs` but `sync::unlink`; makimono keeps `forbid(unsafe_code)`. `JournalSync`
+  and `Guarantee` live in tear-types (`journal_sync`, pure data), because
+  tear-config parses them and makimono executes them and neither depends on
+  the other. `sessions.journal.sync` is internally tagged (`kind:
+  group_commit`, `guarantee`, `interval_ms`, `max_unsynced_bytes`); 0 is
+  refused when the YAML parses and a literal 0 does not compile (E0308,
+  `tests/ui/zero_flush_interval.rs`); with `sync` and the legacy key both
+  set, `sync` wins and the legacy key is logged. The holder forwards, then
+  appends (which marks the journal dirty), and appends first only while
+  `Journal::flushes_before_forwarding()` holds — `write_ahead`, or the
+  `inline-flush` fault; attach replays from the page cache with no flush
+  first. The daemon spells a policy that has a legacy spelling — the default
+  and `write_ahead{persisted}` — as `--fsync-ms N` on the holder's command
+  line, so a holder build before R17 named by `sessions.holder_program`
+  still parses it; any other policy is `--sync <kind>:…`, which such a
+  holder refuses, and that pane alone runs in-process. Documents: a
+  tombstone is still written on the caller's thread and its directory is now
+  flushed after the rename, and `session.json` likewise; session documents
+  and pane metas go through makimono's `DocWriter`, one thread per store
+  with a 50 ms debounce, coalesced per path, read through while pending,
+  never recreating a directory that was archived meanwhile, writing nothing
+  once the store's authority lease is lost (the gate R4's lease gives it),
+  and settled by `release_durable`; praça's snapshot goes through a
+  `DocWriter` of its own, settled by `DaemonHandle::stop`; every atomic
+  write takes a temp name of its own. Three places where the code proved
+  this rung's text wrong: no tail ring was built, because the append still
+  runs under the holder lock right after the forward, so whenever the lock
+  is free the journal's end covers every forwarded offset and no cursor can
+  point past it — the ring has a job only once R21 takes the append off the
+  forwarding thread; the Linux cwd poll keeps a 2 s timer of its own
+  (`tamotsu-cwd`) and moves onto the syncer's wake at R18, so the holder
+  change stays the flush; and the gate's "p90 ≤1.5× that series" is no cell,
+  because one stall a second at 100 keys/s touches ~1 % of the echoes, under
+  what a p90 sees, so a count carries it: the inter-spike gaps are their own
+  metric, `periodic`, and C4 `spikes` is graded by a new budget kind,
+  `Relative{floor: page-cache-series, k: 2, at_least: 4}` (§6). The C4
+  cells: `periodic` `Count{max: 1}` — one gap in the window is what chance
+  gives a flush-free journal on a loaded host (run `post-2`: 1 of 6 gaps, at
+  1,039.8 ms, load 6.7–16.4, beside the page-cache series' 0 of 4), while a
+  stall each second gives 7–11 (v0.1.39, `inline-flush`), so the budget is
+  1, not the rung's 0; `echo-pause` `Floor{page-cache-pause, p50, 1.5}`,
+  `echo-pause-hop` `Floor{page-cache-hop, p50, 2}` (0.5 ms over D's
+  0.24 ms); `flushes` `Count{max: 0}` — the holder's byte-path flush and
+  unlink counters over a 64 MiB flood and 300 keys, read from its probe dump
+  (`cases::PROBE_BACKED`, so `Blind` in a build without `bench-probes`):
+  `makimono::sync` counts every flush and unlink made while a `BytePath` is
+  open on the calling thread, which the holder's pump holds for its whole
+  life and `Journal::append` for its own extent, so the cell is the rung's
+  pump-thread counter (see the verification pass below).
+  The pause cell types 20 keys through the whole chain, each after 1.5 s of
+  silence; the hop cell spawns standalone `tear hold`s and speaks the
+  holder protocol to them (a pre-R17 holder refuses `--sync page_cache`, so
+  its page-cache hop is spelled `--fsync-ms 86400000` and the sample says
+  so). Both run the held and page-cache variants side by side, keys
+  alternating in ABBA order: run one after the other, the ratio of their
+  p50s spread 0.50–2.70× for the hop and 0.94–1.49× for the pause over five
+  runs, against 1.20–1.42× and 0.87–1.09× over three interleaved ones —
+  drift between two 30 s blocks, not the journal. Controls:
+  `write_ahead{persisted}` (kept configuration, timing tier) reddens
+  `spikes`, `echo-pause`, `echo-pause-hop` and `flushes`; the
+  `inline-flush` fault (structural tier) — the pre-R17 holder's flush when
+  due, at rotation and its eviction unlink, before forwarding — reddens
+  `periodic` and `flushes`, and `tearbench reproduce` re-measures the
+  2026-10-07 spikes through it. Gate, `tearbench gate --tier all` with one
+  tearbench from this build, against v0.1.39's `tear` (run `pre-1`, load
+  averages 6.6–8.9) and against this build's (run `post-4`, after the
+  rebase onto R6, 6.3–11.3): `flushes` 84 (83 flushes and 1 unlink in
+  `append`) → 0 (109 flushes and 1 unlink on the syncer); `periodic` 10 of
+  20 gaps → 0 of 0; `spikes` 21 → 0 (the page-cache series 6 and 2, so
+  limits 12 and 4); pause-then-key p50 5,058.6 µs over the page-cache
+  variant's 156.2 µs (32×) → 105.8 over 110.4 µs (0.96×); holder hop p50
+  4,905.8 over 215.3 µs (23×) → 61.8 over 62.0 µs (1.00×); held
+  `NewSession` p50 284.5 → 267.4 ms (n=25 each, `post-1`). `pre-1` exits
+  1, red on `flushes` and `periodic`; `post-4` exits 0. The timing cells
+  read `Blind` in every run, graded by §6's sentinels (UDS one-way 0.46–0.77×
+  the reference: faster, not slower), so their figures above are the
+  samples, not verdicts. In the held typing series the syncer's ~15
+  `F_FULLFSYNC`s stalled no append past 3 ms in `post-4` — p99 156 µs,
+  maximum 877 µs, against the page-cache series' 282 µs and 16.1 ms — and
+  across the four runs from this build the held series read 0, 7, 0 and 0
+  echoes over 3 ms against the page-cache series' 1, 5, 1 and 2, so the
+  kernel-stall question (§8.3) reads no at typing rates. `inline-flush`
+  read `Over` on both its cells in every run (`post-4`: 8 of 18 gaps, 84
+  byte-path flushes and unlinks); `write_ahead` read 1,290–1,484 spikes,
+  pause 5.3–8.0 ms, hop 5.4–8.5 ms and 301–302 byte-path flushes, `Over`
+  everywhere, and since the rebase onto R6's `grade_control`, which gates a
+  control's timing cells on the sentinels too, it reads `Blind` on this
+  host, naming the count cell it reddened. Two runs between those two
+  shaped the budgets above: `post-2` read the one chance gap, and `post-3`,
+  with the variants still one after the other, read the hop at 2.70×. §7:
+  the muted-holder compatibility cell read 0 B lost for this daemon
+  spawning v0.1.39's holder (legacy `--fsync-ms`) and for v0.1.39's daemon
+  spawning this holder; tamotsu's 26 tests pass against v0.1.39's holder
+  binary (`TAMOTSU_HOLDER_BIN`); mado and the wire are untouched, so both
+  daemon × mado pairings are R10's. Holder risk, tamotsu's and makimono's,
+  whose journal and syncer run inside the holder: the holder gains a syncer
+  thread and loses its tick, forwards before it appends, no longer flushes
+  before a replay, and writes its tombstone with a directory flush; a
+  syncer thread that cannot start is refused and logged once, and its work
+  then runs on the pump when due, where it ran before R17. The NixOS
+  crash-VM row is `Pending`: no Linux builder was reachable on 2026-10-08
+  (rio and plo time out from the reference Mac, whose tailnet is offline),
+  so `persisted`'s loss window and the tombstone's survival across a reset
+  stay unmeasured.
+- **Verification pass (2026-10-08).** The `flushes` cell first counted
+  only `Journal::inline_flush`, so a flush anywhere else on the writer read
+  0: one `sync::flush` added to `append`'s group-commit arm — a flush per
+  PTY read, after the forward — left makimono's tests green and the cell at
+  0 while the 64 MiB flood took 328 s against 16, and forward-first hid it from both
+  pause cells. The count now lives in the seam: `makimono::sync` tallies
+  every flush and every `sync::unlink` made while a `BytePath` (`!Send`) is
+  open on the calling thread, `Journal::append` opens one for its own
+  extent, and the holder's pump opens one for its whole life; the same
+  mutation now reads 65,820 byte-path flushes on the cell (run `M7`, against
+  0 for this build and 84 under `inline-flush`, both re-run through the
+  moved counter) and reddens makimono's
+  `group_commit_never_flushes_or_unlinks_on_the_writer` and tamotsu's new
+  `flush_beside` group-commit test; an unlink moved onto the writer reddens
+  two makimono tests, and a flush added to the holder's `ingest` outside
+  `append` two `flush_beside` tests. `flush_beside.rs` runs real holders
+  under `group_commit`, `write_ahead` and `page_cache` and reads their probe
+  dumps: no byte-path flush and at least two journal flushes by exit under
+  `group_commit` (the first segment's directory and the tail the exit
+  commit lands), a flush per read under `write_ahead`, no journal flush
+  under `page_cache`. That forward precedes append is still seen only by
+  the pause cells, which read `Blind` on the reference host. A syncer
+  thread that cannot start was retried and logged on almost every append,
+  each failure draining inline; it is now refused once (makimono's
+  `Worker`, which the `DocWriter` shares) and its work runs on the writer
+  when due. The daemon-side revival in `HeldPty` read and wrote the pane's
+  meta around the `DocWriter`, so a meta `persist_pass` had queued could
+  land after it and drop its `resurrections`; `Revival` now carries the
+  `Store` and the revival goes through it. A deferred write that fails is
+  handed once to `persist_pass` (`Store::take_write_failures`), which
+  forgets its hash caches so the next pass rewrites every document — the
+  retry the synchronous write had. The directory flushes after a tombstone
+  and a `session.json` are counted in makimono's tests, red with the
+  tombstone published by a bare rename. Deferral's cost: a daemon that takes
+  the store over reads only documents that have landed, so a session its
+  predecessor created inside the debounce is not adopted; `held_sessions`'
+  two-daemon test, which failed once in a fully loaded suite, now waits for
+  the session document before starting the second daemon.
 
 #### R5 · Keys never wait on a snapshot
 *Interim on the path · after R1 · replaced by the view's modes at R38.*
@@ -1572,6 +1736,15 @@ R37.*
   daemon with no entry in mado's file.
 - **Old behaviour:** `persist.debounce_ms`; `praca.resident_bindings: mado`
   keeps resident sessions' bindings in mado's file, as today.
+- **Landed early, at R17 (2026-10-08).** The holder's 250 ms tick is gone:
+  a macOS holder has no timer at all, and a Linux holder's cwd poll runs on a
+  2 s timer of its own (`tamotsu-cwd`) until this rung moves it onto the
+  syncer's wake, which R17 left out to keep the holder change to the flush.
+  praça's snapshot already goes through one writer, makimono's `DocWriter`,
+  off the request threads, and every atomic write takes a temp name of its
+  own (`<file>.tmp.<pid>.<n>`), so two connection threads can no longer
+  share one; what is left of the praça half here is the binding's cwd and
+  the daemon owning resident sessions' bindings.
 
 ### Phase D — negotiation both ways, and the holder's reach
 
@@ -2361,16 +2534,28 @@ there. Where the code refines this section:
 `Variant` splits the band into the daemon's and the client's, because the
 pass's `held-bgd` and `held-bg` differ only there; tear-config's
 `SessionDurability`, `Durability`'s configuration twin, is matched both ways
-beside it. `JournalSync` is not a product enum until R17, so the axis renders
-today's `fsync_interval_ms`: `write_ahead` as 0, `group_commit{N}` as N and
-`page_cache` as 86,400,000 ms — which still flushes at every 1 MiB unsynced
-(S `journal.rs`), so the page-cache control is page-cache only at typing
-rates. `Stat` is p50, p90 or p99 and has no maximum, so a gated maximum does
+beside it. Since R17 the journal axis is the product's own
+`tear_types::journal_sync::JournalSync`, matched in `matrix::journal_label`
+(and `Guarantee` in `guarantee_label`), so a policy that lands without a row
+is E0004 (`tests/ui/journal_row_missing.rs`). A held variant's `tear.yaml`
+carries the typed `sessions.journal.sync` and, beside it, the legacy
+`fsync_interval_ms` — `write_ahead` as 0, `group_commit{N}` as N,
+`page_cache` as 86,400,000 ms — so a daemon before R17, which ignores
+`sync`, runs the same control against the same tearbench (there
+`page_cache` still flushes at every 1 MiB unsynced, page-cache only at
+typing rates); a daemon from R17 on lets `sync` win and logs the legacy key
+it ignored. `Stat` is p50, p90 or p99 and has no maximum, so a gated maximum does
 not compile; a p99 budget needs `k ≥ 3`, the reading C2's own ≤2× / ≤3× row
 requires. Throughput cells are ns per MiB, so every `Floor` budget is
-`≤ k × floor` (≥0.6× the ceiling is ≤1.67× its ns per MiB). Three same-run
+`≤ k × floor` (≥0.6× the ceiling is ≤1.67× its ns per MiB). Five same-run
 controls are typed floors beside the primitives: the plain key's echo (C12),
-the page-cache series (C4's spikes) and the bound `NewSession` (C8). The
+the page-cache series (C4's spikes), the page-cache pause and holder hop
+(C4's pause cells, since R17) and the bound `NewSession` (C8). R17 added one
+budget kind, `Relative{floor, k, at_least}` — a count graded against `k ×`
+a same-run control's count and never below `at_least` — for C4's spikes,
+whose target is `≤ max(4, 2×)` the page-cache series; it is a timing cell
+for the sentinels and the noise band, because the count is of echoes over
+3 ms. The
 derivation runs `NotApplicable`, `Pending`, `Blind`, `Errored` (zero samples),
 then `Within` or `Over`; the sentinels gate timing cells only, and the
 host-class table holds the reference Mac's four p50s (F-a 7.38 µs, F-d
@@ -2382,17 +2567,23 @@ R3's four (§5 R3), R4's `mute-sink` (the holder leaves a failed sink's
 socket open, as every holder before R4 does) and `store-lease-off` (the
 daemon declares no incarnation and never checks the lease), R6's
 `array-encoder`, R7's `old-splitter`, R10's two in the window cells
-below, the kept configuration `pane-fate-poll` and the `wake-off` fault, and
+below, the kept configuration `pane-fate-poll` and the `wake-off` fault,
 R5's three, the kept configuration `cursor-keys-via-rpc` (mado's
 `input.cursor_keys_source: daemon-rpc`) and the faults
 `replay-modes-unadvertised` and `modeless-replay`, each run through a real
-engate `Attach` over tear-client's `PaneProducer`. One
+engate `Attach` over tear-client's `PaneProducer`, and R17's `inline-flush`
+fault (the holder before R17: a flush inline when due and at every
+rotation, an unlink at every eviction, before forwarding). R17's kept
+configuration `write_ahead{persisted}` reddens timing cells, so it runs in
+the timing tier, after the clean pause, hop and series runs whose floors it
+is graded against (`control_run_against`). One
 `grade_control` derives every control's red set and audits it, whether the
 control's bad state needs a daemon (`control_run`), a mado window (R10) or
 only tearbench's own process (R6's codec control, R7's split control). A
 timing cell in a control's red set needs quiet sentinels, reads `Blind`
 without them, and grades against a floor measured in the control's own run
-(for `control_run`, the samples it tagged `control:<name>:floor:<floor>`);
+(for `control_run`, the samples it tagged `control:<name>:floor:<floor>`)
+or, for `write_ahead`, in the same gate run;
 the sentinels never gate its count cells, so a count cell that does not
 redden fails the control on a loud host too, and a control whose only
 unproven cells are blind timing cells reads `Blind`, naming the count cells
@@ -2676,8 +2867,10 @@ gate can see the bad state; *Not covered* names what the tier does not reach.
 | a replay that leaves the consumer's modes or history unlike the authority's | `to_ansi` writes every `ModeSet` field as an absolute restore after a soft reset, stacks emptied before their pushes, and history with `rows − 1` line feeds | the `modeless-replay` fault on C7-attach `modes` (10 and 4 fields); `a_replay_restores_every_mode_field_and_twice_equals_once` (proptest over mode sequences) and the vim and history rows in tear-core, red against the pre-rung `to_ansi` (178 rows for 177, `mouse_encoding` off); tear-daemon's `replay_modes` tests through the real subscribe | a consumer of another height than the pane; modes outside `ModeSet` (DECOM, IRM, the scroll region); mado's single kitty stack | only-mitigated (C1) |
 | two history replays per attach | the daemon's first frame is the fenced replay, `replay-modes` says so on the subscription's own handshake, and engate takes no snapshot for a producer whose stream carries it | the `replay-modes-unadvertised` fault on C7-attach `replays` (2, through engate and the real producer); engate's `subscribe` mutated to ignore `replay_source` reddens 5 engate tests, and asked before `subscribe` reddens the ordering test; tear-client's producer mutated to say `Snapshot` takes a snapshot (1 for 0), and mutated to read the control connection's identity reddens `the_replay_source_is_the_subscription_s_own_daemon_s_not_the_control_connection_s`; mado's real-daemon attach, red with `CountedProducer::replay_source` removed (1 snapshot for 0); the fence tests in tear-core, red 5 of 5 with the old unfenced subscribe and 8 of 8 with the feed's guard dropped before the fan-out | a daemon without `replay-modes` (two replays, the old path); embedded attach (R20) | only-mitigated (C1) |
 | an attach replay refused for its size, closing the subscription | the replay always carries the screen and the modes; the grid clones only the newest history rows whose replay floor fits `MAX_PANE_BYTES`, and `to_ansi_within` drops the fewest oldest of those until it fits | `a_replay_over_the_frame_cap_leaves_out_the_oldest_history_and_the_stream_stays_live`, red against the unbounded replay (the first frame never comes, EOF); `a_replay_over_its_budget_drops_the_fewest_oldest_rows_and_keeps_screen_and_modes` (byte-identical to the shorter history's replay, and one row fewer would not fit); `a_pane_bytes_body_of_max_pane_bytes_fills_the_frame_cap_exactly` | a screen whose replay alone passes the cap still closes the subscription; the rows left out are logged by the daemon, not told to the consumer | only-mitigated (C1) |
-| a flush on the byte path that nobody chose | `NonZero` intervals; only `write_ahead` flushes before forwarding; rotation and eviction run on the syncer | control `write_ahead{persisted}`; the pump-thread flush counter | a kernel stall of appends behind an in-flight flush (unmeasured; R17's gate) | parse-time-rejected |
-| a crash loses more than the declared window | `group_commit{persisted}`; a directory flush after every tombstone and `session.json` rename | a NixOS VM hard reset mid-flood, with a `page_cache` control | macOS has no crash harness; the drive's honesty about its cache | only-mitigated (C2) |
+| a flush on the byte path that nobody chose | `journal.sync` has no inline-when-due variant: intervals and bounds are `NonZero`, the legacy `fsync_interval_ms: 0` parses to the named `write_ahead`, and only `write_ahead` flushes before forwarding; rotation's flush and eviction's unlink run on the syncer; `makimono::sync` counts every flush and unlink made under a `BytePath`, which the holder's pump holds for its life and every `Journal::append` for its own | `trybuild`: a zero interval, E0308 (`zero_flush_interval.rs`), and a policy with no bench row, E0004 (`journal_row_missing.rs`); C4 `flushes` (the holder's byte-path counters) 0, against 84 with v0.1.39's holder, 301–302 under the control `write_ahead{persisted}` and 84 under the fault `inline-flush` (2026-10-08); a flush added after the forward in `append`'s group-commit arm read 0 while the counter lived in `Journal::inline_flush`, and reads 65,820 since it moved into the seam (verification pass, 2026-10-08), reddening makimono's `group_commit_never_flushes_or_unlinks_on_the_writer` and tamotsu's `flush_beside` group-commit test; an unlink moved onto the writer reddens two makimono tests, a flush in the holder's `ingest` outside `append` two `flush_beside` tests | a flush through a primitive `flush_seam.rs` does not name (`libc`) or outside makimono and tamotsu; a flush on another thread that the pump waits on; holders spawned before R17; the kernel's own writeback | parse-time-rejected |
+| a flush that names no guarantee | every flush goes through `makimono::sync`, whose primitive is chosen per `Guarantee` and OS; `flush_seam.rs` refuses std's `sync_data`/`sync_all`, nix's `fsync`/`fdatasync` and the `F_FULLFSYNC`/`F_BARRIERFSYNC` arguments elsewhere in makimono and tamotsu, and a segment unlink outside `sync::unlink` | `tear-bench/tests/flush_seam.rs`, red against v0.1.39 (`atomic.rs`, `journal.rs`); its matcher tests name each primitive | a crate other than makimono and tamotsu; a flush spelled through `libc` | only-mitigated (C1) |
+| a deferred document resurrects an archived session, or lands for a daemon that lost the store | `DocWriter` writes into an existing directory only, and checks the store's lease before each batch; a failed write is handed once to `persist_pass`, which rewrites every document on its next pass; a revival's meta goes through the same writer | makimono `a_deferred_write_never_recreates_a_directory_moved_away`, `a_deferred_document_never_revives_an_archived_session`, `a_closed_gate_drops_the_batch_and_counts_it`, `a_failed_write_is_counted_once_for_the_owner_to_retry` | a lease lost between the check and the rename; a crash inside the 50 ms debounce loses that window of documents, never a tombstone; a daemon that takes the store over inside the debounce does not adopt a session whose document has not landed; `persist_pass`'s retry has no test of its own | only-mitigated (C1) |
+| a crash loses more than the declared window | `group_commit{persisted}`; a directory flush after every tombstone and `session.json` rename, and after every segment rotation | a NixOS VM hard reset mid-flood, with a `page_cache` control — `Pending`: no Linux builder was reachable at R17 (2026-10-08); the directory flushes are counted by makimono's `a_tombstone_and_a_session_document_flush_their_directory_and_a_meta_does_not`, red with the tombstone published by a bare rename | macOS has no crash harness; the drive's honesty about its cache | only-mitigated (C2) |
 | an unbounded backlog per viewer | bounded rings and a resync; a held pane's byte consumers read the journal; a process-bound pane's keep a capped backlog | `trybuild`: the unbounded queue named without `bench-probes`, pinned stderr; the unbounded-queue fault | a resynced legacy consumer's history has a gap | truly-unrep (no unbounded queue in the production build) |
 | bytes delivered twice at attach | attach at offset N under the pane lock; tear producers have no unfenced subscribe | `trybuild`: the two-call subscribe on a tear producer, E0599; engate's two-call path, interleaved | generic engate producers | truly-unrep (tear producers) |
 | a gap in a held pane's output passes silently | the holder reports `Gap{from, to}`; `follow` treats an offset past its own as a gap | a 128 MiB flood with the daemon stopped mid-flood | PROTO-1 holders, which clamp without a word | parse-time-rejected |
@@ -2749,8 +2942,13 @@ decision, and every rung that depends on it says so.
 - mado's own VT throughput (its benches cover only motion curves); it sizes
   the pre-flip view lane's batch budget and tells how often a legacy
   subscriber lags (R22).
-- Whether an in-flight `F_FULLFSYNC` stalls appends to the same file (R17's
-  gate).
+- Answered at R17 for typing rates: an in-flight `F_FULLFSYNC` on the
+  syncer adds no stall the page-cache series does not show too — over a
+  15 s series at 100 keys/s, four gate runs read 0, 7, 0 and 0 held echoes
+  over 3 ms against the page-cache series' 1, 5, 1 and 2 (§5 R17; `post-4`:
+  p99 156 µs, maximum 877 µs). Still open: the same under a flood,
+  and `persisted`'s loss window across a reset (the NixOS VM row, `Pending`
+  until a Linux builder is reachable).
 - Whether unpainted presents fully explain the afterimage reports (R12's A/B).
 - GitHub's macOS VM: whether it exposes Metal and real flush semantics; cells
   it cannot measure become typed `NotApplicable` in CI and stay measured on

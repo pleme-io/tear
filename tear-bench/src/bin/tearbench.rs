@@ -371,6 +371,9 @@ const STANDALONE: &[&str] = &[
     "window",
     "cursor-keys-via-rpc",
     "replay-controls",
+    "flushes",
+    "inline-flush",
+    "journal-timing",
 ];
 
 fn control_case(name: &str, (run, detail): (gate::ControlRun, String)) -> std::io::Result<()> {
@@ -408,6 +411,9 @@ fn standalone_case(h: &Harness, v: Variant, name: &str) -> std::io::Result<()> {
         "replay-controls" => gate::replay_controls(h, &mut Vec::new())
             .into_iter()
             .try_for_each(|(c, run, detail)| control_case(c.name(), (run, detail))),
+        "flushes" => gate::flushes(h, &mut Vec::new()),
+        "inline-flush" => control_case(name, gate::inline_flush_control(h, &mut Vec::new())),
+        "journal-timing" => control_case(name, gate::journal_timing(h, &mut Vec::new(), &Ok(()))),
         other => Err(std::io::Error::other(format!("unknown case {other}"))),
     }
 }

@@ -1,5 +1,6 @@
 use tear_client::Transport;
 use tear_config::SessionDurability;
+pub use tear_types::journal_sync::{Guarantee, JournalSync};
 use tear_types::{Durability, HostRole};
 
 tear_types::closed_vocabulary! {
@@ -25,6 +26,7 @@ pub const LANDED: &[Rung] = &[
     Rung::R6,
     Rung::R7,
     Rung::R10,
+    Rung::R17,
 ];
 
 #[must_use]
@@ -213,6 +215,8 @@ tear_types::closed_vocabulary! {
         EchoHeldIdle => "echo-held-idle",
         PlainKeyEcho => "plain-key-echo",
         PageCacheSeries => "page-cache-series",
+        PageCachePause => "page-cache-pause",
+        PageCacheHop => "page-cache-hop",
         BoundNewSession => "bound-new-session",
     }
 }
@@ -256,9 +260,11 @@ impl Floor {
     pub const fn source(self) -> FloorSource {
         match self {
             Floor::Present | Floor::ParkedWindow => FloorSource::Mado,
-            Floor::PlainKeyEcho | Floor::PageCacheSeries | Floor::BoundNewSession => {
-                FloorSource::SameRunControl
-            }
+            Floor::PlainKeyEcho
+            | Floor::PageCacheSeries
+            | Floor::PageCachePause
+            | Floor::PageCacheHop
+            | Floor::BoundNewSession => FloorSource::SameRunControl,
             Floor::EchoEmbedded
             | Floor::EchoDaemon
             | Floor::EchoHeld
@@ -296,6 +302,11 @@ pub enum Budget {
     Exactly {
         n: u64,
     },
+    Relative {
+        floor: Floor,
+        k: f64,
+        at_least: u64,
+    },
     NotApplicable {
         why: &'static str,
     },
@@ -314,6 +325,7 @@ impl Budget {
             Budget::Count { .. } => "count",
             Budget::Bytes { .. } => "bytes",
             Budget::Exactly { .. } => "exactly",
+            Budget::Relative { .. } => "relative",
             Budget::NotApplicable { .. } => "not-applicable",
             Budget::Pending { .. } => "pending",
         }
@@ -327,7 +339,13 @@ impl Budget {
                 | Budget::Count { .. }
                 | Budget::Bytes { .. }
                 | Budget::Exactly { .. }
+                | Budget::Relative { .. }
         )
+    }
+
+    #[must_use]
+    pub const fn is_timing(self) -> bool {
+        matches!(self, Budget::Floor { .. } | Budget::Relative { .. })
     }
 }
 
@@ -396,6 +414,7 @@ metrics! {
     new_session => NewSession, "new-session", "a NewSession round trip";
     restart => Restart, "restart", "restart or re-adoption to accepting and live";
     spikes => Spikes, "spikes", "echoes over 3 ms in a 15 s open-loop typing series at 100 keys/s";
+    periodic => Periodic, "periodic", "gaps of 990–1,040 ms between consecutive spikes of that series: a once-a-second stall's signature";
     paste => Paste, "paste", "UI-blocked time for a paste, and its arrival rate";
     observer => Observer, "observer", "an observer read (MCP pane_snapshot_text) at depth";
     resize => Resize, "resize", "per drag step: resizes, reflows, SIGWINCH";
@@ -443,6 +462,7 @@ tear_types::closed_vocabulary! {
         WakeOff => "wake-off",
         ReplayModesUnadvertised => "replay-modes-unadvertised",
         ModelessReplay => "modeless-replay",
+        InlineFlush => "inline-flush",
     }
 }
 
@@ -479,7 +499,8 @@ impl Control {
             | Control::StoreLeaseOff
             | Control::WakeOff
             | Control::ReplayModesUnadvertised
-            | Control::ModelessReplay => ControlKind::Fault,
+            | Control::ModelessReplay
+            | Control::InlineFlush => ControlKind::Fault,
         }
     }
 
@@ -487,7 +508,7 @@ impl Control {
     pub const fn rung(self) -> Rung {
         match self {
             Control::BandBackground => Rung::R2,
-            Control::JournalWriteAhead => Rung::R17,
+            Control::JournalWriteAhead | Control::InlineFlush => Rung::R17,
             Control::CursorKeysViaRpc
             | Control::ReplayModesUnadvertised
             | Control::ModelessReplay => Rung::R5,
@@ -515,7 +536,7 @@ impl Control {
                 "launchd Adaptive puts the daemon and holders at PRI 4; the bench reproduces it with PRIO_DARWIN_BG, as taskpolicy -b does"
             }
             Control::JournalWriteAhead => {
-                "sessions.journal.fsync_interval_ms: 0 flushes on every PTY read (S journal.rs:149-158)"
+                "journal.sync: write_ahead{persisted}, durable before visible: every PTY read is flushed before it is forwarded (the legacy fsync_interval_ms: 0)"
             }
             Control::CursorKeysViaRpc => {
                 "mado's input.cursor_keys_source: daemon-rpc, the only source before R5: pane_cursor_keys_mode over RPC, then SendKeys (S mado gui_tear_attach.rs:891-899)"
@@ -570,6 +591,9 @@ impl Control {
             }
             Control::ModelessReplay => {
                 "the replay carries no modes, as to_ansi did before R5: only ?1049h and ?25l (S pane_snapshot.rs:372-480)"
+            }
+            Control::InlineFlush => {
+                "the holder before R17: the journal flushes inline when due, every second or MiB and at every segment rotation, and unlinks evicted segments, under the holder lock before forwarding (S journal.rs:128-158, 214-238 and holder.rs:163-184 at v0.1.39)"
             }
         }
     }
@@ -680,6 +704,16 @@ pub(crate) const fn check_budget(b: Budget) {
             );
         }
         Budget::Count { .. } | Budget::Bytes { .. } | Budget::Exactly { .. } => {}
+        Budget::Relative { floor, k, .. } => {
+            assert!(
+                k > 0.0 && k < 1.0e6,
+                "a relative multiple must be positive and finite"
+            );
+            assert!(
+                matches!(floor.source(), FloorSource::SameRunControl),
+                "a relative count is graded against a same-run control"
+            );
+        }
         Budget::NotApplicable { why } => {
             assert!(!why.is_empty(), "NotApplicable needs a reason");
         }
@@ -750,34 +784,57 @@ tear_types::closed_vocabulary! {
     Answerer { Consumer => "consumer", Authority => "authority" }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum JournalSync {
-    WriteAhead,
-    GroupCommit { interval_ms: u64 },
-    PageCache,
-}
+pub const PAGE_CACHE_LEGACY_MS: u64 = 86_400_000;
 
-impl JournalSync {
-    pub const PAGE_CACHE_INTERVAL_MS: u64 = 86_400_000;
-
-    #[must_use]
-    pub const fn fsync_interval_ms(self) -> u64 {
-        match self {
-            JournalSync::WriteAhead => 0,
-            JournalSync::GroupCommit { interval_ms } => interval_ms,
-            JournalSync::PageCache => Self::PAGE_CACHE_INTERVAL_MS,
-        }
-    }
-
-    #[must_use]
-    pub fn label(self) -> String {
-        match self {
-            JournalSync::WriteAhead => "write-ahead".into(),
-            JournalSync::GroupCommit { interval_ms } => format!("group-commit-{interval_ms}ms"),
-            JournalSync::PageCache => "page-cache".into(),
-        }
+product_rows! {
+    pub fn journal_label(JournalSync) -> &'static str {
+        JournalSync::PageCache => "page-cache",
+        JournalSync::GroupCommit { .. } => "group-commit",
+        JournalSync::WriteAhead { .. } => "write-ahead",
     }
 }
+
+product_rows! {
+    pub fn guarantee_label(Guarantee) -> &'static str {
+        Guarantee::Persisted => "persisted",
+        Guarantee::Ordered => "ordered",
+        Guarantee::HandedToDevice => "handed-to-device",
+    }
+}
+
+#[must_use]
+pub fn journal_variant_label(sync: JournalSync) -> String {
+    match sync {
+        JournalSync::PageCache => journal_label(sync).into(),
+        JournalSync::GroupCommit {
+            guarantee,
+            interval_ms,
+            max_unsynced_bytes,
+        } => format!(
+            "{}-{}-{}ms-{}b",
+            journal_label(sync),
+            guarantee_label(guarantee),
+            interval_ms.get(),
+            max_unsynced_bytes.get()
+        ),
+        JournalSync::WriteAhead { guarantee } => {
+            format!("{}-{}", journal_label(sync), guarantee_label(guarantee))
+        }
+    }
+}
+
+#[must_use]
+pub fn legacy_interval_ms(sync: JournalSync) -> u64 {
+    sync.legacy_interval_ms().unwrap_or(match sync {
+        JournalSync::PageCache => PAGE_CACHE_LEGACY_MS,
+        JournalSync::GroupCommit { interval_ms, .. } => interval_ms.get(),
+        JournalSync::WriteAhead { .. } => 0,
+    })
+}
+
+pub const WRITE_AHEAD: JournalSync = JournalSync::WriteAhead {
+    guarantee: Guarantee::Persisted,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DurabilityRow {
@@ -869,7 +926,11 @@ impl Variant {
         transport: TransportKind::Unix,
         daemon_band: Band::Default,
         client_band: Band::Default,
-        journal: JournalSync::GroupCommit { interval_ms: 1000 },
+        journal: JournalSync::GroupCommit {
+            guarantee: Guarantee::Persisted,
+            interval_ms: tear_types::journal_sync::DEFAULT_INTERVAL_MS,
+            max_unsynced_bytes: tear_types::journal_sync::DEFAULT_MAX_UNSYNCED_BYTES,
+        },
     };
 
     pub const BOUND: Variant = Variant {
@@ -901,7 +962,7 @@ impl Variant {
         (
             "held-write-ahead",
             Variant {
-                journal: JournalSync::WriteAhead,
+                journal: WRITE_AHEAD,
                 ..Variant::HELD
             },
         ),
@@ -949,7 +1010,7 @@ impl Variant {
                     self.transport.name(),
                     self.daemon_band.name(),
                     self.client_band.name(),
-                    self.journal.label()
+                    journal_variant_label(self.journal)
                 )
             },
             |(n, _)| (*n).to_string(),
@@ -961,9 +1022,10 @@ impl Variant {
         let row = durability_row(self.durability);
         match row.config {
             SessionDurability::Held => format!(
-                "sessions:\n  durability: {}\n  journal:\n    fsync_interval_ms: {}\n",
+                "sessions:\n  durability: {}\n  journal:\n    sync: {}\n    fsync_interval_ms: {}\n",
                 row.yaml,
-                self.journal.fsync_interval_ms()
+                serde_json::to_string(&self.journal).unwrap_or_default(),
+                legacy_interval_ms(self.journal)
             ),
             SessionDurability::ProcessBound => format!("sessions:\n  durability: {}\n", row.yaml),
         }
@@ -986,5 +1048,6 @@ product_rows! {
         tear_types::probes::Fault::ArrayEncoder => Control::ArrayEncoder,
         tear_types::probes::Fault::ReplayModesUnadvertised => Control::ReplayModesUnadvertised,
         tear_types::probes::Fault::ModelessReplay => Control::ModelessReplay,
+        tear_types::probes::Fault::InlineFlush => Control::InlineFlush,
     }
 }

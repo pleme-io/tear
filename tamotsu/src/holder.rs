@@ -21,8 +21,8 @@ use crate::sink::Sink;
 const SINK_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN_GRACE: Duration = Duration::from_millis(300);
 const END_GRACE: Duration = Duration::from_millis(1500);
-const TICK: Duration = Duration::from_millis(250);
-const CWD_POLL_TICKS: u32 = 8;
+#[cfg(target_os = "linux")]
+const CWD_POLL: Duration = Duration::from_secs(2);
 const REPLAY_CHUNK: usize = 256 * 1024;
 const BANNER: &str = "\r\n\x1b[0m\x1b[2m── tear: session resurrected — the processes above ended; this is a new shell in the same place ──\x1b[0m\r\n";
 
@@ -51,6 +51,27 @@ enum Admission {
 }
 
 impl State {
+    fn append(&mut self, bytes: &[u8]) {
+        if let Err(e) = self.journal.append(bytes) {
+            eprintln!("tamotsu: journal append failed ({e}); bytes stay live but are not durable");
+            self.journal.note_lost(bytes.len() as u64);
+        }
+    }
+
+    fn forward(&mut self, at: u64, bytes: &[u8]) {
+        let failed = self.attached.as_mut().is_some_and(|a| {
+            a.sink
+                .send(&FromHolder::Bytes {
+                    at,
+                    data: bytes.to_vec(),
+                })
+                .is_err()
+        });
+        if failed {
+            self.retire_failed();
+        }
+    }
+
     fn admission(&self, incarnation: Option<u64>) -> Admission {
         match incarnation {
             Some(n) => match self.authority {
@@ -143,7 +164,7 @@ pub fn run(args: HoldArgs) -> anyhow::Result<()> {
     let mut journal = pane.open_journal(args.bounds)?;
     if args.resurrected {
         journal.append(BANNER.as_bytes())?;
-        journal.sync()?;
+        journal.commit();
     }
     let listener = bind(&args.socket)?;
     let pair = NativePtySystem::default().openpty(PtySize {
@@ -190,11 +211,12 @@ pub fn run(args: HoldArgs) -> anyhow::Result<()> {
             .name("tamotsu-accept".into())
             .spawn(move || h.accept(&listener))?;
     }
+    #[cfg(target_os = "linux")]
     {
         let h = Arc::clone(&holder);
         thread::Builder::new()
-            .name("tamotsu-tick".into())
-            .spawn(move || h.tick())?;
+            .name("tamotsu-cwd".into())
+            .spawn(move || h.poll_cwd())?;
     }
     {
         let h = Arc::clone(&holder);
@@ -235,6 +257,7 @@ fn bind(socket: &Path) -> io::Result<UnixListener> {
 
 impl Holder {
     fn pump(&self, mut reader: Box<dyn Read + Send>) {
+        let _path = makimono::BytePath::enter();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match reader.read(&mut buf) {
@@ -250,20 +273,12 @@ impl Holder {
     fn ingest(&self, bytes: &[u8]) {
         let mut st = self.state.lock();
         let at = st.journal.end();
-        if let Err(e) = st.journal.append(bytes) {
-            eprintln!("tamotsu: journal append failed ({e}); bytes stay live but are not durable");
-            st.journal.note_lost(bytes.len() as u64);
-        }
-        let failed = st.attached.as_mut().is_some_and(|a| {
-            a.sink
-                .send(&FromHolder::Bytes {
-                    at,
-                    data: bytes.to_vec(),
-                })
-                .is_err()
-        });
-        if failed {
-            st.retire_failed();
+        if st.journal.flushes_before_forwarding() {
+            st.append(bytes);
+            st.forward(at, bytes);
+        } else {
+            st.forward(at, bytes);
+            st.append(bytes);
         }
     }
 
@@ -393,7 +408,6 @@ impl Holder {
             }
             Admission::Admit => {}
         }
-        let _ = st.journal.sync();
         if let Err(e) = replay(&st.journal, &mut sink, from) {
             eprintln!(
                 "tamotsu: the replay to {} failed ({e}); its connection is shut down both ways",
@@ -448,19 +462,12 @@ impl Holder {
         let _ = kill(pid, sig);
     }
 
-    fn tick(&self) {
-        let mut n: u32 = 0;
+    #[cfg(target_os = "linux")]
+    fn poll_cwd(&self) {
         loop {
-            thread::sleep(TICK);
-            {
-                let mut st = self.state.lock();
-                let _ = st.journal.sync_if_due();
-            }
-            n = n.wrapping_add(1);
-            if n % CWD_POLL_TICKS == 0 {
-                if let Some(cwd) = self.child_pid.and_then(child_cwd) {
-                    let _ = self.pane.write_polled_cwd(&cwd);
-                }
+            thread::sleep(CWD_POLL);
+            if let Some(cwd) = self.child_pid.and_then(child_cwd) {
+                let _ = self.pane.write_polled_cwd(&cwd);
             }
         }
     }
@@ -475,7 +482,7 @@ impl Holder {
         let recorded = self.pane.tombstone().ok().flatten().unwrap_or(ending);
         {
             let mut st = self.state.lock();
-            let _ = st.journal.sync();
+            st.journal.commit();
             if let Some(mut attached) = st.attached.take() {
                 let _ = attached.sink.send(&FromHolder::Exited { ending: recorded });
             }
@@ -492,9 +499,4 @@ fn child_cwd(pid: u32) -> Option<String> {
     fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn child_cwd(_pid: u32) -> Option<String> {
-    None
 }

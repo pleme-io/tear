@@ -2,6 +2,7 @@ pub mod cases;
 pub mod daemon;
 pub mod files;
 pub mod isolation;
+pub mod journal;
 pub mod procs;
 pub mod reproduce;
 pub mod rig;

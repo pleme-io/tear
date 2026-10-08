@@ -703,7 +703,7 @@ fn type_open_loop(
     Ok((sends, recvs, start))
 }
 
-fn record_series(h: &Harness, rig: &Rig, typed: &Typed) -> Series {
+fn record_series(h: &Harness, rig: &Rig, typed: &Typed, tag: Tag) -> Series {
     let (sends, recvs, start) = typed;
     let mut echoes = Vec::with_capacity(sends.len());
     let mut mismatched = 0;
@@ -716,7 +716,8 @@ fn record_series(h: &Harness, rig: &Rig, typed: &Typed) -> Series {
             (ns(t.saturating_duration_since(*ts)), true)
         });
         echoes.push((t_ms, lat));
-        h.emit(
+        tag.emit(
+            h,
             Sample::new("series", &rig.label, "echo", i, lat, Unit::Ns)
                 .ok(*ok && got)
                 .detail(format!("t_send_ms={t_ms:.3}")),
@@ -733,11 +734,17 @@ fn record_series(h: &Harness, rig: &Rig, typed: &Typed) -> Series {
         out.sent,
         recvs.len()
     ));
+    let mut p = Sample::new("series", &rig.label, "spike-gaps-at-1hz", 0, hz as f64, Unit::Count).detail(format!(
+        "{hz} of {gaps} gaps between consecutive spikes at 990-1040 ms; {spikes} spikes over 3 ms in n={}",
+        out.sent
+    ));
     if is_canonical_held(rig) {
         s = s.cell(Cell::new(Case::C4, Metric::Spikes));
+        p = p.cell(Cell::new(Case::C4, Metric::Periodic));
     }
-    h.emit(s);
-    if rig.variant.journal == crate::matrix::JournalSync::PageCache {
+    tag.emit(h, s);
+    tag.emit(h, p);
+    if rig.variant.journal == crate::matrix::JournalSync::PageCache && tag == Tag::Cells {
         h.emit(Sample::new(
             &format!("floor:{}", Floor::PageCacheSeries.name()),
             &rig.label,
@@ -757,6 +764,16 @@ fn record_series(h: &Harness, rig: &Rig, typed: &Typed) -> Series {
 }
 
 pub fn series(h: &Harness, rig: &Rig, secs: u64, period: Duration) -> io::Result<Series> {
+    series_tagged(h, rig, secs, period, Tag::Cells)
+}
+
+pub fn series_tagged(
+    h: &Harness,
+    rig: &Rig,
+    secs: u64,
+    period: Duration,
+    tag: Tag,
+) -> io::Result<Series> {
     let (sid, pane, sub) = rig.echo_pane("series")?;
     for i in 0..50 {
         let b = key_byte(i);
@@ -768,7 +785,7 @@ pub fn series(h: &Harness, rig: &Rig, secs: u64, period: Duration) -> io::Result
     drain(&sub.rx, Duration::from_millis(100));
     let n = usize::try_from(u128::from(secs) * 1000 / period.as_millis().max(1)).unwrap_or(0);
     let typed = type_open_loop(rig, pane, &sub, n, period)?;
-    let out = record_series(h, rig, &typed);
+    let out = record_series(h, rig, &typed, tag);
     drop(sub);
     rig.kill(sid);
     Ok(out)
@@ -1722,6 +1739,7 @@ pub fn audit(h: &Harness, d: &Daemon, rig: &Rig, keys: usize) -> io::Result<Audi
 }
 
 pub const PROBE_BACKED: &[Cell] = &[
+    Cell::new(Case::C4, Metric::Flushes),
     Cell::new(Case::C9, Metric::Loss),
     Cell::new(Case::C9, Metric::Allocations),
     Cell::new(Case::C12(Input::Keys), Metric::Rpcs),
@@ -1731,7 +1749,7 @@ pub const PROBE_BACKED: &[Cell] = &[
 
 fn without_probes(cell: Cell) -> String {
     format!(
-        "{} reaches PaneGrid through tear-core's bench-probes feature; this build has none",
+        "{} is read from bench-probes counters (PaneGrid's, or the holder's dump); this build has none",
         cell.name()
     )
 }

@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use makimono::PaneDir;
+use makimono::{PaneDir, Store};
 use parking_lot::{Condvar, Mutex};
 
 use crate::args::HoldArgs;
@@ -46,6 +46,7 @@ pub struct Revival {
     pub program: HoldProgram,
     pub args: HoldArgs,
     pub env: Vec<(String, String)>,
+    pub store: Store,
 }
 
 pub type OnBytes = Box<dyn FnMut(&[u8]) + Send>;
@@ -398,15 +399,16 @@ fn repair(
     revivals.push_back(now);
     let mut args = revival.args.clone();
     args.resurrected = true;
-    if let Ok(Some(mut meta)) = pane.read_meta() {
+    if let Ok(Some(mut meta)) = revival.store.read_meta(pane) {
         args.cwd = pane.revive_cwd(&meta).or(args.cwd);
         meta.resurrections += 1;
-        let _ = pane.write_meta(&meta);
+        let _ = revival.store.defer_meta(pane, &meta);
     }
     let revived = Revival {
         program: revival.program.clone(),
         args,
         env: revival.env.clone(),
+        store: revival.store.clone(),
     };
     spawn_holder(&revived)?;
     let mut stream = connect_when_ready(&revived.args.socket, READY_DEADLINE)?;
