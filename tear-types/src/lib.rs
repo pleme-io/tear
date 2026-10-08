@@ -6,7 +6,9 @@
 //! backend (in-process, local daemon, remote SSH, tmux passthrough)
 //! implements.
 //!
-//! **No I/O. No subprocess. No filesystem.** Just types + serde.
+//! **No subprocess. No filesystem.** Types + serde, the frame codec
+//! over any `Read`/`Write`, and — on unix only — the socket profile
+//! every tear socket is opened through ([`wire::socket`]).
 //!
 //! ## Why this crate exists at all
 //!
@@ -31,9 +33,11 @@
 //!
 //! ## What lives here vs. elsewhere
 //!
-//! Pure data + the trait surface. Anything that opens a PTY or talks
-//! to disk lives in `tear-core`. Anything that opens a socket or
-//! speaks RPC lives in `tear-daemon` / `tear-client`.
+//! Pure data, the trait surface and the wire. Anything that opens a PTY
+//! or talks to disk lives in `tear-core`. The RPC itself — serving it and
+//! calling it — lives in `tear-daemon` / `tear-client`; both open their
+//! sockets through [`wire::socket`], so a socket's buffers and its Nagle
+//! setting are decided in one place (PERFORMANCE.md R8).
 
 #![forbid(unsafe_code)]
 #![doc(html_root_url = "https://docs.rs/tear-types/0.1.0")]

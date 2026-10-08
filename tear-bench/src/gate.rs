@@ -10,6 +10,7 @@ use crate::harness::cases::{self, AfterStall};
 use crate::harness::daemon::Daemon;
 use crate::harness::daemon::Options;
 use crate::harness::rig::Rig;
+use crate::harness::transport::{self, Sweep};
 use crate::harness::window::{self, PaneFate, WindowOptions, WindowRun};
 use crate::harness::{Harness, Tag, arm_client, isolated_rig_with, procs};
 use crate::matrix::{
@@ -156,6 +157,7 @@ impl ControlSpec {
 
 fn graded(h: &Harness, control: Control, cell: Cell, mut sample: Sample) -> (Cell, f64) {
     sample.bench = format!("control:{}", control.name());
+    sample.cell = None;
     let value = sample.value;
     h.emit(sample);
     (cell, value)
@@ -359,6 +361,131 @@ pub fn wire_controls(h: &Harness, bands: &mut Vec<String>) -> Vec<(Control, Cont
     });
     out.push((control, run, detail));
     out
+}
+
+fn blind_or_failed(e: &io::Error) -> (ControlRun, String) {
+    if e.kind() == io::ErrorKind::Unsupported {
+        (ControlRun::Blind, e.to_string())
+    } else {
+        (ControlRun::Failed, format!("the control run errored: {e}"))
+    }
+}
+
+fn faulted(control: Control) -> Options {
+    Options {
+        faults: Some(control.name().to_string()),
+        ..Options::default()
+    }
+}
+
+pub fn uds_buffer_control(h: &Harness, bands: &mut Vec<String>) -> (ControlRun, String) {
+    let control = Control::UdsBufferOsDefault;
+    let opts = Options {
+        uds_buffer: Some(tear_types::wire::socket::UdsBuffer::OsDefault),
+        ..Options::default()
+    };
+    match transport::sockets(h, bands, &opts, Sweep::Uds) {
+        Ok(counts) => grade_control(
+            control,
+            &transport::emit_sockets(h, Tag::Control(control), &counts),
+            &FloorSet::default(),
+            &Ok(()),
+        ),
+        Err(e) => blind_or_failed(&e),
+    }
+}
+
+pub fn two_write_control(h: &Harness, bands: &mut Vec<String>) -> (ControlRun, String) {
+    let control = Control::TwoWriteFraming;
+    match transport::syscalls(h, bands, &faulted(control)) {
+        Ok(sys) => {
+            let sample = sys.sample("syscalls", &Variant::BOUND.label());
+            let values = vec![graded(
+                h,
+                control,
+                Cell::new(Case::C2, Metric::Syscalls),
+                sample,
+            )];
+            grade_control(control, &values, &FloorSet::default(), &Ok(()))
+        }
+        Err(e) => blind_or_failed(&e),
+    }
+}
+
+pub const CONNECT_REPS: usize = 30;
+
+fn connect_floors(h: &Harness, bands: &mut Vec<String>, tag: Tag) -> Result<FloorSet, String> {
+    let mut floors = FloorSet::default();
+    let plan = Plan {
+        scale: 1,
+        band: Band::Interactive,
+    };
+    let m = floor::tcp::round_trip(plan).map_err(|e| format!("the TCP floor errored: {e}"))?;
+    floors.add(m.floor, m.ns.iter().copied());
+    let _ = crate::seam::apply_process_band(Band::Default);
+    let (c, _) = with_daemon_opts(
+        h,
+        Variant::BOUND,
+        "control-connect-floor",
+        &Options::default(),
+        bands,
+        |_, rig| cases::connect(h, rig, CONNECT_REPS, tag),
+    )
+    .map_err(|e| format!("the UDS connect floor errored: {e}"))?;
+    floors.add(Floor::UdsConnectSubscribe, c.floor);
+    Ok(floors)
+}
+
+pub fn accept_poll_control(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    quiet: &Result<(), String>,
+) -> (ControlRun, String) {
+    let control = Control::AcceptPoll;
+    if !cfg!(feature = "bench-probes") {
+        return (
+            ControlRun::Blind,
+            "this tearbench has no bench-probes, so it cannot arm a fault".into(),
+        );
+    }
+    let tag = Tag::Control(control);
+    let floors = match connect_floors(h, bands, tag) {
+        Ok(f) => f,
+        Err(e) => return (ControlRun::Failed, e),
+    };
+    let values = transport::idle(h, bands, &faulted(control)).and_then(|idle| {
+        let mut values = idle.emit(h, tag);
+        let (c, _) = with_daemon_opts(
+            h,
+            Variant::TCP,
+            "control-accept-poll",
+            &faulted(control),
+            bands,
+            |_, rig| cases::connect(h, rig, CONNECT_REPS, tag),
+        )?;
+        values.extend(c.cells);
+        Ok(values)
+    });
+    match values {
+        Ok(values) => grade_control(control, &values, &floors, quiet),
+        Err(e) => blind_or_failed(&e),
+    }
+}
+
+pub fn nagle_control(h: &Harness, bands: &mut Vec<String>) -> (ControlRun, String) {
+    let control = Control::Nagle;
+    arm_client(&[control]);
+    let counts = transport::sockets(h, bands, &faulted(control), Sweep::Tcp);
+    arm_client(&[]);
+    match counts {
+        Ok(counts) => grade_control(
+            control,
+            &transport::emit_sockets(h, Tag::Control(control), &counts),
+            &FloorSet::default(),
+            &Ok(()),
+        ),
+        Err(e) => blind_or_failed(&e),
+    }
 }
 
 fn report_control(h: &Harness, control: Control, run: ControlRun, detail: &str) {
@@ -765,6 +892,41 @@ fn step(h: &Harness, name: &str, r: io::Result<()>) {
     }
 }
 
+pub fn transport_tier(
+    h: &Harness,
+    bands: &mut Vec<String>,
+    quiet: &Result<(), String>,
+) -> Vec<(Control, ControlRun, String)> {
+    step(
+        h,
+        "sockets",
+        transport::sockets(h, bands, &Options::default(), Sweep::All)
+            .map(|counts| drop(transport::emit_sockets(h, Tag::Cells, &counts))),
+    );
+    step(
+        h,
+        "syscalls",
+        transport::syscalls(h, bands, &Options::default())
+            .map(|sys| h.emit(sys.sample("syscalls", &Variant::BOUND.label()))),
+    );
+    step(
+        h,
+        "idle",
+        transport::idle(h, bands, &Options::default()).map(|idle| drop(idle.emit(h, Tag::Cells))),
+    );
+    let mut controls = Vec::new();
+    for (control, (run, detail)) in [
+        (Control::UdsBufferOsDefault, uds_buffer_control(h, bands)),
+        (Control::TwoWriteFraming, two_write_control(h, bands)),
+        (Control::AcceptPoll, accept_poll_control(h, bands, quiet)),
+        (Control::Nagle, nagle_control(h, bands)),
+    ] {
+        report_control(h, control, run, &detail);
+        controls.push((control, run, detail));
+    }
+    controls
+}
+
 pub struct Structural {
     pub controls: Vec<(Control, ControlRun, String)>,
     pub window: Result<(), String>,
@@ -863,6 +1025,7 @@ pub fn structural(
     );
     step(h, "stall", stall(h, bands));
     step(h, "twin", twin(h, bands));
+    controls.extend(transport_tier(h, bands, quiet));
     muted_holders(h, bands);
     let r4 = [
         (Control::MuteSink, mute_sink_control(h, bands)),
@@ -939,13 +1102,15 @@ pub fn timing(h: &Harness, bands: &mut Vec<String>) {
             }),
         );
     }
-    step(
-        h,
-        "connect",
-        with_daemon(h, Variant::TCP, "gate-connect", bands, |_, rig| {
-            cases::connect(h, rig, 30)
-        }),
-    );
+    for variant in [Variant::BOUND, Variant::TCP] {
+        step(
+            h,
+            &format!("connect-{}", variant.label()),
+            with_daemon(h, variant, "gate-connect", bands, |_, rig| {
+                cases::connect(h, rig, CONNECT_REPS, Tag::Cells).map(drop)
+            }),
+        );
+    }
     for variant in [Variant::BOUND, Variant::HELD] {
         step(h, "startup", cases::startup(h, variant, 5));
     }
@@ -957,6 +1122,7 @@ fn same_run_floors(h: &Harness, floors: &mut FloorSet) {
         Floor::PlainKeyEcho,
         Floor::PageCacheSeries,
         Floor::BoundNewSession,
+        Floor::UdsConnectSubscribe,
     ] {
         let bench = format!("floor:{}", f.name());
         floors.add(

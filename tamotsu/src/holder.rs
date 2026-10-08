@@ -13,6 +13,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem};
+use tear_types::wire::socket::{self as profile, UdsBuffer, UdsRole};
 
 use crate::args::HoldArgs;
 use crate::proto::{FromHolder, HolderStatus, PROTO, ToHolder, read_to_holder, write_from_holder};
@@ -268,8 +269,18 @@ impl Holder {
     }
 
     fn accept(self: &Arc<Self>, listener: &UnixListener) {
-        for conn in listener.incoming() {
-            let Ok(stream) = conn else { continue };
+        loop {
+            let Ok(profiled) =
+                profile::accept_uds(listener, UdsBuffer::default(), UdsRole::HolderAccept)
+            else {
+                continue;
+            };
+            if let Some(e) = profiled.refused {
+                eprintln!(
+                    "tamotsu: the socket buffers were refused ({e}); this connection keeps the kernel's"
+                );
+            }
+            let stream = profiled.stream;
             let h = Arc::clone(self);
             let _ = thread::Builder::new()
                 .name("tamotsu-conn".into())

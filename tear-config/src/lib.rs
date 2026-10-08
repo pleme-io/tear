@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
+use tear_types::wire::socket::UdsBuffer;
 use tear_types::{KeyBind, KeyChord, StatusBar, TearTheme};
 
 /// Failure modes for config loading.
@@ -174,6 +175,39 @@ pub struct TearConfig {
 
     #[serde(default)]
     pub sessions: SessionsConfig,
+
+    #[serde(default)]
+    pub transport: TransportConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportConfig {
+    #[serde(default, deserialize_with = "uds_buffer_or_profile")]
+    pub uds_buffer: UdsBuffer,
+}
+
+impl TransportConfig {
+    #[must_use]
+    pub fn read_once() -> TransportConfig {
+        static READ: std::sync::OnceLock<TransportConfig> = std::sync::OnceLock::new();
+        READ.get_or_init(|| LiveConfig::default().load().transport.clone())
+            .clone()
+    }
+}
+
+fn uds_buffer_or_profile<'de, D: serde::Deserializer<'de>>(d: D) -> Result<UdsBuffer, D::Error> {
+    let raw = serde_yaml_ng::Value::deserialize(d)?;
+    Ok(
+        serde_yaml_ng::from_value::<UdsBuffer>(raw.clone()).unwrap_or_else(|e| {
+            warn!(
+                value = ?raw,
+                error = %e,
+                profile = %UdsBuffer::default(),
+                "transport.uds_buffer refused: it takes a positive byte count or `os-default`; this entry keeps the profile and the rest of tear.yaml applies"
+            );
+            UdsBuffer::default()
+        }),
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +462,7 @@ impl Default for TearConfig {
             auth_token_env: None,
             scrollback: ScrollbackConfig::default(),
             sessions: SessionsConfig::default(),
+            transport: TransportConfig::default(),
         }
     }
 }
@@ -875,6 +910,9 @@ impl shikumi::TieredConfig for TearConfig {
             auth_token_env: None,
             scrollback: <ScrollbackConfig as shikumi::TieredConfig>::bare(),
             sessions: SessionsConfig::default(),
+            transport: TransportConfig {
+                uds_buffer: UdsBuffer::OsDefault,
+            },
         }
     }
 
@@ -1187,6 +1225,48 @@ mod tests {
         let p = config_path_from(None, &places(&[]));
         assert!(p.is_absolute(), "homeless resolution gave {}", p.display());
         assert!(p.ends_with("tear/tear.yaml"));
+    }
+
+    #[test]
+    fn transport_uds_buffer_defaults_to_the_profile_and_takes_os_default_or_bytes() {
+        assert_eq!(
+            TearConfig::default().transport.uds_buffer,
+            UdsBuffer::default()
+        );
+        let read = |yaml: &str| serde_yaml_ng::from_str::<TearConfig>(yaml).unwrap();
+        assert_eq!(
+            read("transport:\n  uds_buffer: os-default\n")
+                .transport
+                .uds_buffer,
+            UdsBuffer::OsDefault
+        );
+        assert_eq!(
+            read("transport:\n  uds_buffer: 1048576\n")
+                .transport
+                .uds_buffer
+                .requested(),
+            Some(1_048_576)
+        );
+        let cfg = TearConfig {
+            transport: TransportConfig {
+                uds_buffer: UdsBuffer::OsDefault,
+            },
+            ..TearConfig::default()
+        };
+        assert_eq!(read(&serde_yaml_ng::to_string(&cfg).unwrap()), cfg);
+    }
+
+    #[test]
+    fn a_refused_uds_buffer_keeps_the_profile_and_every_other_key() {
+        for bad in ["banana", "0", "-1", "{ bytes: 4 }"] {
+            let cfg: TearConfig = serde_yaml_ng::from_str(&format!(
+                "prefix: ctrl+a\nsessions:\n  durability: held\ntransport:\n  uds_buffer: {bad}\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.transport.uds_buffer, UdsBuffer::default(), "{bad}");
+            assert_eq!(cfg.prefix, "ctrl+a", "{bad}");
+            assert_eq!(cfg.sessions.durability, SessionDurability::Held, "{bad}");
+        }
     }
 
     #[test]

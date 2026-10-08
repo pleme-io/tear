@@ -252,6 +252,7 @@ impl InProcess {
                 args: plan.args.to_vec(),
             },
             env: plan.env.clone(),
+            uds_buffer: self.uds_buffer(),
         };
         let (on_bytes, on_exit) = self.pane_callbacks(plan.pane_id, grid, None);
         HeldPty::launch(revival, &durable.authority, on_bytes, on_exit)
@@ -370,7 +371,7 @@ impl InProcess {
                 .flatten()
                 .unwrap_or_else(|| d.synth_meta(pane));
             let tomb = pd.tombstone().ok().flatten();
-            match classify(tomb, HeldPty::probe(&meta.holder_socket)) {
+            match classify(tomb, HeldPty::probe(&meta.holder_socket, self.uds_buffer())) {
                 Verdict::Ended(_) => ended.push(*pid),
                 Verdict::Held => plan.push((*pid, meta, false)),
                 Verdict::Orphaned => plan.push((*pid, meta, true)),
@@ -438,6 +439,7 @@ impl InProcess {
         self.grids.lock().insert(pid, Arc::clone(&grid));
         let spawn_env = tear_types::SpawnEnv::from_overrides(meta.overrides.clone());
         let env = self.child_env(pid, &spawn_env);
+        let uds_buffer = self.uds_buffer();
         let revival_for = |meta: &PaneMeta, resurrected: bool| Revival {
             program: d.program.clone(),
             args: HoldArgs {
@@ -456,6 +458,7 @@ impl InProcess {
                 args: meta.args.clone(),
             },
             env: env.clone(),
+            uds_buffer,
         };
         let held = if revive {
             None

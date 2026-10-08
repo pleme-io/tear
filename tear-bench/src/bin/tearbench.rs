@@ -371,6 +371,13 @@ const STANDALONE: &[&str] = &[
     "window",
     "cursor-keys-via-rpc",
     "replay-controls",
+    "sockets",
+    "syscalls",
+    "idle",
+    "uds-buffer-os-default",
+    "two-write-framing",
+    "accept-poll",
+    "nagle",
 ];
 
 fn control_case(name: &str, (run, detail): (gate::ControlRun, String)) -> std::io::Result<()> {
@@ -408,6 +415,31 @@ fn standalone_case(h: &Harness, v: Variant, name: &str) -> std::io::Result<()> {
         "replay-controls" => gate::replay_controls(h, &mut Vec::new())
             .into_iter()
             .try_for_each(|(c, run, detail)| control_case(c.name(), (run, detail))),
+        "sockets" => tear_bench::harness::transport::sockets(
+            h,
+            &mut Vec::new(),
+            &tear_bench::harness::daemon::Options::default(),
+            tear_bench::harness::transport::Sweep::All,
+        )
+        .map(|c| {
+            tear_bench::harness::transport::emit_sockets(h, Tag::Cells, &c);
+        }),
+        "syscalls" => tear_bench::harness::transport::syscalls(
+            h,
+            &mut Vec::new(),
+            &tear_bench::harness::daemon::Options::default(),
+        )
+        .map(|s| h.emit(s.sample("syscalls", &Variant::BOUND.label()))),
+        "idle" => tear_bench::harness::transport::idle(
+            h,
+            &mut Vec::new(),
+            &tear_bench::harness::daemon::Options::default(),
+        )
+        .map(|i| drop(i.emit(h, Tag::Cells))),
+        "uds-buffer-os-default" => control_case(name, gate::uds_buffer_control(h, &mut Vec::new())),
+        "two-write-framing" => control_case(name, gate::two_write_control(h, &mut Vec::new())),
+        "accept-poll" => control_case(name, gate::accept_poll_control(h, &mut Vec::new(), &Ok(()))),
+        "nagle" => control_case(name, gate::nagle_control(h, &mut Vec::new())),
         other => Err(std::io::Error::other(format!("unknown case {other}"))),
     }
 }
@@ -481,7 +513,7 @@ fn run_cases(h: &Harness, names: &str, variant: &str) -> ExitCode {
             "keys" => cases::keys_at_depths(h, &rig, gate::KEYS_PER_DEPTH, Tag::Cells).map(drop),
             "tokened" => cases::tokened(h, &rig, cases::TOKENED_KEYS, Tag::Cells).map(drop),
             "paste" => cases::paste(h, &rig, cases::PASTE_BYTES, Tag::Cells).map(drop),
-            "connect" => cases::connect(h, &rig, 30),
+            "connect" => cases::connect(h, &rig, gate::CONNECT_REPS, Tag::Cells).map(drop),
             other => Err(std::io::Error::other(format!("unknown case {other}"))),
         };
         failed |= !note(h, name, r);

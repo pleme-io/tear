@@ -90,7 +90,7 @@
 #[cfg(feature = "engate")]
 pub mod engate_producer;
 
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -100,9 +100,10 @@ use std::thread;
 
 use parking_lot::{Mutex, RwLock};
 
+use tear_types::wire::socket::{self as profile, TcpRole, UdsBuffer, UdsRole};
 use tear_types::wire::{
-    FrameSize, FrameTooLarge, INPUT_CHUNK_BYTES, Request, Response, read_msg, too_large,
-    write_frame, write_msg,
+    Frame, FrameSize, FrameTooLarge, INPUT_CHUNK_BYTES, READ_BUFFER_BYTES, Request, Response,
+    read_msg, too_large, write_msg,
 };
 use tear_types::{
     Capability, ControlError, ControlResult, DaemonIdentity, Direction, MultiplexerControl, PaneId,
@@ -138,10 +139,12 @@ impl Transport {
         Ok(Transport::Unix(PathBuf::from(s)))
     }
 
-    fn connect(&self) -> io::Result<TransportStream> {
+    fn connect(&self, uds_buffer: UdsBuffer) -> io::Result<TransportStream> {
         match self {
-            Transport::Unix(p) => UnixStream::connect(p).map(TransportStream::Unix),
-            Transport::Tcp(addr) => TcpStream::connect(addr).map(TransportStream::Tcp),
+            Transport::Unix(p) => profile::connect_uds(p, uds_buffer, UdsRole::ClientDial)
+                .map(|s| TransportStream::Unix(s.stream)),
+            Transport::Tcp(addr) => profile::connect_tcp(addr, TcpRole::ClientDial)
+                .map(|s| TransportStream::Tcp(s.stream)),
         }
     }
 
@@ -223,6 +226,7 @@ pub struct Client {
     /// daemon predates `Request::Hello`. Replaced on every re-dial.
     daemon: RwLock<Arc<DaemonIdentity>>,
     auth_token: Option<String>,
+    uds_buffer: UdsBuffer,
 }
 
 /// Handle returned by [`Client::subscribe_pane_bytes`] and
@@ -275,26 +279,26 @@ impl Drop for SubscribeHandle {
 
 struct Conn {
     reader: BufReader<TransportStream>,
-    writer: BufWriter<TransportStream>,
+    writer: TransportStream,
 }
 
 impl Conn {
-    fn open(transport: &Transport) -> io::Result<Self> {
-        let stream = transport.connect()?;
+    fn open(transport: &Transport, uds_buffer: UdsBuffer) -> io::Result<Self> {
+        let stream = transport.connect(uds_buffer)?;
         let reader_stream = stream.try_clone()?;
         Ok(Self {
-            reader: BufReader::new(reader_stream),
-            writer: BufWriter::new(stream),
+            reader: BufReader::with_capacity(READ_BUFFER_BYTES, reader_stream),
+            writer: stream,
         })
     }
 
-    fn exchange(&mut self, body: &[u8]) -> io::Result<Response> {
-        write_frame(&mut self.writer, body)?;
+    fn exchange(&mut self, frame: &Frame) -> io::Result<Response> {
+        frame.write_to(&mut self.writer)?;
         read_msg(&mut self.reader)
     }
 
     fn socket(&self) -> io::Result<TransportStream> {
-        self.writer.get_ref().try_clone()
+        self.writer.try_clone()
     }
 }
 
@@ -335,8 +339,8 @@ impl Failure {
     }
 }
 
-fn encode_request(req: &Request) -> ControlResult<Vec<u8>> {
-    tear_types::wire::encode(req).map_err(|e| match FrameTooLarge::of(&e) {
+fn encode_request(req: &Request) -> ControlResult<Frame> {
+    Frame::encode(req).map_err(|e| match FrameTooLarge::of(&e) {
         Some(len) => ControlError::Rejected(too_large("this request", FrameSize::Encoded(len))),
         None => ControlError::Transport(e.to_string()),
     })
@@ -414,7 +418,15 @@ impl Client {
         transport: Transport,
         auth_token: Option<String>,
     ) -> io::Result<Self> {
-        let (conn, daemon) = Self::handshake(&transport, auth_token.as_deref(), None)?;
+        Self::connect_transport_profiled(transport, auth_token, UdsBuffer::default())
+    }
+
+    pub fn connect_transport_profiled(
+        transport: Transport,
+        auth_token: Option<String>,
+        uds_buffer: UdsBuffer,
+    ) -> io::Result<Self> {
+        let (conn, daemon) = Self::handshake(&transport, auth_token.as_deref(), None, uds_buffer)?;
         Ok(Self {
             link: Mutex::new(Link {
                 conn: Some(conn),
@@ -424,6 +436,7 @@ impl Client {
             transport,
             daemon: RwLock::new(Arc::new(daemon)),
             auth_token,
+            uds_buffer,
         })
     }
 
@@ -431,9 +444,10 @@ impl Client {
         transport: &Transport,
         auth_token: Option<&str>,
         identity: Option<u64>,
+        uds_buffer: UdsBuffer,
     ) -> io::Result<(Conn, DaemonIdentity)> {
-        let mut conn = Self::dial(transport, auth_token)?;
-        let daemon = Self::probe_capabilities(transport, &mut conn, auth_token)?;
+        let mut conn = Self::dial(transport, auth_token, uds_buffer)?;
+        let daemon = Self::probe_capabilities(transport, &mut conn, auth_token, uds_buffer)?;
         if let Some(id) = identity {
             round_trip_ok_on(
                 &mut conn,
@@ -449,8 +463,12 @@ impl Client {
     /// establishes a connection goes through here, so the re-dial
     /// after a lost probe is byte-for-byte the same handshake as the
     /// original.
-    fn dial(transport: &Transport, auth_token: Option<&str>) -> io::Result<Conn> {
-        let mut conn = Conn::open(transport)?;
+    fn dial(
+        transport: &Transport,
+        auth_token: Option<&str>,
+        uds_buffer: UdsBuffer,
+    ) -> io::Result<Conn> {
+        let mut conn = Conn::open(transport, uds_buffer)?;
         if let Some(token) = auth_token {
             round_trip_ok_on(
                 &mut conn,
@@ -502,6 +520,7 @@ impl Client {
         transport: &Transport,
         conn: &mut Conn,
         auth_token: Option<&str>,
+        uds_buffer: UdsBuffer,
     ) -> io::Result<DaemonIdentity> {
         let req = Request::Hello {
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -523,7 +542,7 @@ impl Client {
             // transport failed). Re-dial so the caller's connection is
             // usable, and record protocol 0.
             Err(_) => {
-                *conn = Self::dial(transport, auth_token)?;
+                *conn = Self::dial(transport, auth_token, uds_buffer)?;
                 Ok(DaemonIdentity::pre_capability())
             }
         }
@@ -631,9 +650,15 @@ impl Client {
     fn subscription_conn(&self) -> io::Result<(Conn, DaemonIdentity)> {
         #[cfg(feature = "bench-probes")]
         if tear_types::probes::active(tear_types::probes::Fault::RawSubscribe) {
-            return Conn::open(&self.transport).map(|c| (c, DaemonIdentity::pre_capability()));
+            return Conn::open(&self.transport, self.uds_buffer)
+                .map(|c| (c, DaemonIdentity::pre_capability()));
         }
-        Self::handshake(&self.transport, self.auth_token.as_deref(), None)
+        Self::handshake(
+            &self.transport,
+            self.auth_token.as_deref(),
+            None,
+            self.uds_buffer,
+        )
     }
 
     /// Subscribe to a pane's PTY byte stream. Opens a fresh connection
@@ -745,18 +770,18 @@ impl Client {
         if tear_types::probes::active(tear_types::probes::Fault::LegacyReplay) {
             return self.rpc_legacy(&req);
         }
-        let body = encode_request(&req)?;
+        let frame = encode_request(&req)?;
         let mut link = self.link.lock();
-        self.call(&mut link, &req, &body)
+        self.call(&mut link, &req, &frame)
     }
 
-    fn call(&self, link: &mut Link, req: &Request, body: &[u8]) -> ControlResult<Response> {
+    fn call(&self, link: &mut Link, req: &Request, frame: &Frame) -> ControlResult<Response> {
         tear_types::probe!(ClientRpcs);
-        let resp = match self.exchange(link, body) {
+        let resp = match self.exchange(link, frame) {
             Ok(resp) => resp,
             Err(Failure::Lost(_)) if replay(req) != Replay::Never => {
                 tear_types::probe!(ClientReplays);
-                self.exchange(link, body).map_err(Failure::into_control)?
+                self.exchange(link, frame).map_err(Failure::into_control)?
             }
             Err(f) => return Err(f.into_control()),
         };
@@ -766,37 +791,43 @@ impl Client {
         Ok(resp)
     }
 
-    fn exchange(&self, link: &mut Link, body: &[u8]) -> Result<Response, Failure> {
+    fn exchange(&self, link: &mut Link, frame: &Frame) -> Result<Response, Failure> {
         let mut conn = match link.conn.take() {
             Some(c) => c,
             None => self.redial(link)?,
         };
-        let resp = conn.exchange(body).map_err(Failure::of)?;
+        let resp = conn.exchange(frame).map_err(Failure::of)?;
         link.conn = Some(conn);
         Ok(resp)
     }
 
     fn redial(&self, link: &Link) -> Result<Conn, Failure> {
         tear_types::probe!(ClientRedials);
-        let (conn, daemon) =
-            Self::handshake(&self.transport, self.auth_token.as_deref(), link.identity)
-                .map_err(Failure::Unreachable)?;
+        let (conn, daemon) = Self::handshake(
+            &self.transport,
+            self.auth_token.as_deref(),
+            link.identity,
+            self.uds_buffer,
+        )
+        .map_err(Failure::Unreachable)?;
         *self.daemon.write() = Arc::new(daemon);
         Ok(conn)
     }
 
     #[cfg(feature = "bench-probes")]
     fn rpc_legacy(&self, req: &Request) -> ControlResult<Response> {
-        let body = encode_request(req)?;
+        let frame = encode_request(req)?;
         let mut link = self.link.lock();
         tear_types::probe!(ClientRpcs);
         let first = match link.conn.as_mut() {
-            Some(conn) => conn.exchange(&body),
+            Some(conn) => conn.exchange(&frame),
             None => Err(io::Error::from(io::ErrorKind::NotConnected)),
         };
         let resp = match first {
             Err(lost) => {
-                let Ok(fresh) = Self::dial(&self.transport, self.auth_token.as_deref()) else {
+                let Ok(fresh) =
+                    Self::dial(&self.transport, self.auth_token.as_deref(), self.uds_buffer)
+                else {
                     return Err(ControlError::Transport(lost.to_string()));
                 };
                 tear_types::probe!(ClientRedials);
@@ -805,7 +836,7 @@ impl Client {
                     return Err(ControlError::Transport(lost.to_string()));
                 }
                 tear_types::probe!(ClientReplays);
-                conn.exchange(&body)
+                conn.exchange(&frame)
                     .map_err(|e| ControlError::Transport(e.to_string()))?
             }
             Ok(resp) => resp,
@@ -825,7 +856,7 @@ impl Client {
                 id,
                 bytes: chunk.to_vec(),
             };
-            let outcome = encode_request(&req).and_then(|body| self.call(&mut link, &req, &body));
+            let outcome = encode_request(&req).and_then(|frame| self.call(&mut link, &req, &frame));
             match outcome {
                 Ok(Response::Ok) => delivered += chunk.len(),
                 Ok(other) => {
@@ -2382,7 +2413,7 @@ mod tests {
             link: parking_lot::Mutex::new(Link {
                 conn: Some(Conn {
                     reader: BufReader::new(TransportStream::Unix(stream.try_clone().unwrap())),
-                    writer: BufWriter::new(TransportStream::Unix(stream)),
+                    writer: TransportStream::Unix(stream),
                 }),
                 identity: None,
             }),
@@ -2393,6 +2424,7 @@ mod tests {
             // and the right default for a client assembled by hand.
             daemon: RwLock::new(Arc::new(DaemonIdentity::pre_capability())),
             auth_token: None,
+            uds_buffer: UdsBuffer::default(),
         };
         let err = match me.authenticate("wrong-secret") {
             Ok(()) => panic!("bad token must error"),
@@ -2404,6 +2436,41 @@ mod tests {
         // read_msg forever and join() never returns.
         drop(me);
         let _ = server.join();
+    }
+
+    #[test]
+    fn every_client_connection_is_sized_and_a_tcp_one_has_nagle_off() {
+        let dir = std::env::temp_dir().join(format!("tc-r8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let unix = Transport::Unix(socket.clone());
+        for (buffer, sized) in [(UdsBuffer::default(), true), (UdsBuffer::OsDefault, false)] {
+            let conn = Conn::open(&unix, buffer).unwrap();
+            let TransportStream::Unix(s) = &conn.writer else {
+                panic!("a unix transport dials a unix stream");
+            };
+            let (snd, rcv) = profile::uds_buffers(s).unwrap();
+            let profile = tear_types::wire::socket::UDS_BUFFER_BYTES as usize;
+            assert_eq!(
+                snd >= profile && rcv >= profile,
+                sized,
+                "{buffer}: {snd} / {rcv}"
+            );
+            let _ = listener.accept().unwrap();
+        }
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let conn = Conn::open(
+            &Transport::Tcp(tcp.local_addr().unwrap()),
+            UdsBuffer::default(),
+        )
+        .unwrap();
+        let TransportStream::Tcp(t) = &conn.writer else {
+            panic!("a tcp transport dials a tcp stream");
+        };
+        assert!(t.nodelay().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// identify_as on a daemon with no leader-policy pane is a

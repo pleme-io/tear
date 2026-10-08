@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::wire::socket::SocketRole;
+
 pub use crate::probe_env::{DUMP as DUMP_ENV, FAULTS as FAULTS_ENV};
 
 crate::closed_vocabulary! {
@@ -17,6 +19,9 @@ crate::closed_vocabulary! {
         ArrayEncoder => "array-encoder",
         ReplayModesUnadvertised => "replay-modes-unadvertised",
         ModelessReplay => "modeless-replay",
+        TwoWriteFraming => "two-write-framing",
+        Nagle => "nagle",
+        AcceptPoll => "accept-poll",
     }
 }
 
@@ -34,6 +39,9 @@ crate::closed_vocabulary! {
         HolderDisplaced => "holder-displaced",
         SnapshotRows => "snapshot-rows",
         AuditWrites => "audit-writes",
+        DaemonRpcRequests => "daemon-rpc-requests",
+        DaemonRpcReads => "daemon-rpc-reads",
+        DaemonRpcWrites => "daemon-rpc-writes",
     }
 }
 
@@ -52,6 +60,10 @@ static COUNTS: [AtomicU64; COUNTER_SLOTS] = [const { AtomicU64::new(0) }; COUNTE
 static LEVELS: [AtomicU64; GAUGE_SLOTS] = [const { AtomicU64::new(0) }; GAUGE_SLOTS];
 static PEAKS: [AtomicU64; GAUGE_SLOTS] = [const { AtomicU64::new(0) }; GAUGE_SLOTS];
 static TOTALS: [AtomicU64; GAUGE_SLOTS] = [const { AtomicU64::new(0) }; GAUGE_SLOTS];
+static SOCKETS_SEEN: [AtomicU64; SocketRole::COUNT] =
+    [const { AtomicU64::new(0) }; SocketRole::COUNT];
+static SOCKETS_UNDER: [AtomicU64; SocketRole::COUNT] =
+    [const { AtomicU64::new(0) }; SocketRole::COUNT];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FaultList {
@@ -121,8 +133,27 @@ pub fn total(gauge: Gauge) -> u64 {
     TOTALS[gauge.index()].load(Ordering::Relaxed)
 }
 
+pub fn socket(role: SocketRole, under_profile: bool) {
+    SOCKETS_SEEN[role.index()].fetch_add(1, Ordering::Relaxed);
+    if under_profile {
+        SOCKETS_UNDER[role.index()].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[must_use]
+pub fn sockets(role: SocketRole) -> (u64, u64) {
+    (
+        SOCKETS_SEEN[role.index()].load(Ordering::Relaxed),
+        SOCKETS_UNDER[role.index()].load(Ordering::Relaxed),
+    )
+}
+
 pub fn reset() {
-    for c in &COUNTS {
+    for c in COUNTS
+        .iter()
+        .chain(SOCKETS_SEEN.iter())
+        .chain(SOCKETS_UNDER.iter())
+    {
         c.store(0, Ordering::SeqCst);
     }
     for g in LEVELS.iter().chain(PEAKS.iter()).chain(TOTALS.iter()) {
@@ -136,6 +167,8 @@ pub enum Reading {
     GaugeLevel(Gauge, u64),
     GaugePeak(Gauge, u64),
     GaugeTotal(Gauge, u64),
+    SocketsSeen(SocketRole, u64),
+    SocketsUnder(SocketRole, u64),
     Armed(Fault),
 }
 
@@ -147,6 +180,8 @@ impl Reading {
             Reading::GaugeLevel(g, v) => format!("gauge-level\t{}\t{v}", g.name()),
             Reading::GaugePeak(g, v) => format!("gauge-peak\t{}\t{v}", g.name()),
             Reading::GaugeTotal(g, v) => format!("gauge-total\t{}\t{v}", g.name()),
+            Reading::SocketsSeen(r, v) => format!("sockets-seen\t{}\t{v}", r.name()),
+            Reading::SocketsUnder(r, v) => format!("sockets-under\t{}\t{v}", r.name()),
             Reading::Armed(f) => format!("fault\t{}\t1", f.name()),
         }
     }
@@ -162,6 +197,8 @@ impl Reading {
             "gauge-level" => Some(Reading::GaugeLevel(Gauge::parse(name)?, value)),
             "gauge-peak" => Some(Reading::GaugePeak(Gauge::parse(name)?, value)),
             "gauge-total" => Some(Reading::GaugeTotal(Gauge::parse(name)?, value)),
+            "sockets-seen" => Some(Reading::SocketsSeen(SocketRole::parse(name)?, value)),
+            "sockets-under" => Some(Reading::SocketsUnder(SocketRole::parse(name)?, value)),
             "fault" => Some(Reading::Armed(Fault::parse(name)?)),
             _ => None,
         }
@@ -170,8 +207,14 @@ impl Reading {
 
 #[must_use]
 pub fn readings() -> Vec<Reading> {
-    let mut out = Vec::with_capacity(COUNTER_SLOTS + 3 * GAUGE_SLOTS + FAULT_SLOTS);
+    let mut out =
+        Vec::with_capacity(COUNTER_SLOTS + 3 * GAUGE_SLOTS + 2 * SocketRole::COUNT + FAULT_SLOTS);
     out.extend(Counter::ALL.iter().map(|c| Reading::Counter(*c, count(*c))));
+    for role in SocketRole::all() {
+        let (seen, under) = sockets(role);
+        out.push(Reading::SocketsSeen(role, seen));
+        out.push(Reading::SocketsUnder(role, under));
+    }
     for g in Gauge::ALL {
         out.push(Reading::GaugeLevel(*g, level(*g)));
         out.push(Reading::GaugePeak(*g, peak(*g)));
@@ -221,6 +264,8 @@ mod tests {
             Reading::GaugeLevel(Gauge::SubscriberBacklog, 3),
             Reading::GaugePeak(Gauge::SubscriberBacklog, 9),
             Reading::GaugeTotal(Gauge::SubscriberBacklog, 12),
+            Reading::SocketsSeen(SocketRole::parse("uds-holder-accept").unwrap(), 2),
+            Reading::SocketsUnder(SocketRole::parse("tcp-client-dial").unwrap(), 1),
             Reading::Armed(Fault::MuteSink),
         ];
         for r in rows {

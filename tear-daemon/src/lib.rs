@@ -45,21 +45,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tear_config::LiveConfig;
 use tear_core::InProcess;
 use tear_types::MultiplexerControl;
 use tear_types::shutai::{Declared, Shutai};
-use tear_types::wire::{Framed, Request, Response, WireError, read_frame, write_msg};
+use tear_types::wire::socket::{self as profile, Listening, Profiled, TcpRole, UdsBuffer, UdsRole};
+use tear_types::wire::{
+    BufferedStream, Framed, Request, Response, WireError, read_frame, write_msg,
+};
 use tracing::{debug, error, info, warn};
 
 use crate::audit::{AuditEvent, AuditLog};
+
+const UNWOKEN_JOIN: Duration = Duration::from_secs(1);
 
 /// Handle returned by [`start`]. Dropping it (or calling
 /// [`DaemonHandle::stop`]) stops the accept loop and joins the
 /// accept thread.
 pub struct DaemonHandle {
     socket_path: PathBuf,
+    listening: Listening,
     stop: Arc<AtomicBool>,
     accept_thread: Option<thread::JoinHandle<()>>,
     /// Kept alive so dropping the handle drops the InProcess (and
@@ -228,12 +235,30 @@ impl DaemonHandle {
         // Nudge the blocking accept() — a self-connect is the
         // cheapest cross-platform way to wake it; the accept
         // returns, sees stop=true, exits.
-        let _ = UnixStream::connect(&self.socket_path);
+        let waker = self.listening.wake();
         if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+            match &waker {
+                Ok(_) => {
+                    let _ = h.join();
+                }
+                Err(e) => {
+                    let until = Instant::now() + UNWOKEN_JOIN;
+                    while !h.is_finished() && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if h.is_finished() {
+                        let _ = h.join();
+                    } else {
+                        warn!(listening = ?self.listening, error = %e, "the accept loop could not be woken; it is left to exit at its next connection");
+                    }
+                }
+            }
         }
+        drop(waker);
         self._inproc.release_durable();
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Listening::Unix(path) = &self.listening {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -353,12 +378,9 @@ pub fn start_tcp_with_config(
             )
         })?;
 
-    // Use a synthetic socket_path so DaemonHandle.signal_and_join's
-    // UDS-self-connect nudge is a no-op for TCP. The accept loop
-    // checks `stop` on a short timeout via set_nonblocking, so the
-    // wake-up doesn't need to be filesystem-mediated.
     Ok(DaemonHandle {
         socket_path: PathBuf::from(format!("tcp://{bound}")),
+        listening: Listening::Tcp(bound),
         stop,
         accept_thread: Some(accept_thread),
         _inproc: inproc,
@@ -424,6 +446,8 @@ pub fn start_with_config(
         std::fs::create_dir_all(parent)?;
     }
     let listener = UnixListener::bind(&socket_path)?;
+    let uds_buffer = live_config.load().transport.uds_buffer;
+    inproc.set_uds_buffer(uds_buffer);
 
     // ★ THE CONFIG'S FIRST CONSUMER, AT START. `scrollback.rows` was parsed,
     // stored, hot-reloaded and round-tripped through `GetConfig`/`SetConfig`
@@ -454,7 +478,7 @@ pub fn start_with_config(
     // is acting — see theory/TEGATA.md's shutai), not for access.
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
 
-    info!(path = %socket_path.display(), mode = "0600", "tear-daemon listening");
+    info!(path = %socket_path.display(), mode = "0600", uds_buffer = %uds_buffer, "tear-daemon listening");
 
     // Stamp the bound socket path on the InProcess backend so
     // every PTY child it spawns can inherit `TEAR_SOCKET=<path>`
@@ -543,7 +567,6 @@ pub fn start_with_config(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_accept = stop.clone();
     let inproc_for_accept = inproc.clone();
-    let socket_for_accept = socket_path.clone();
     let config_for_accept = live_config.clone();
     let audit_for_accept = audit.clone();
     let token_for_accept = required_token.clone();
@@ -557,7 +580,7 @@ pub fn start_with_config(
                 stop_for_accept,
                 inproc_for_accept,
                 config_for_accept,
-                socket_for_accept,
+                uds_buffer,
                 audit_for_accept,
                 token_for_accept,
                 Some(praca_for_accept),
@@ -565,6 +588,7 @@ pub fn start_with_config(
         })?;
 
     Ok(DaemonHandle {
+        listening: Listening::Unix(socket_path.clone()),
         socket_path,
         stop,
         accept_thread: Some(accept_thread),
@@ -577,9 +601,9 @@ pub fn start_with_config(
 }
 
 /// TCP accept loop — mirrors `accept_loop` but reads from a
-/// TcpListener. Uses `set_nonblocking` + a short sleep so the
-/// stop flag can fire promptly (no UDS-self-connect trick for
-/// TCP).
+/// TcpListener. It blocks in accept like the UDS loop and is woken the
+/// same way, by a self-connect from [`DaemonHandle::stop`]; every
+/// accepted stream has Nagle off (PERFORMANCE.md R8).
 fn accept_loop_tcp(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -589,17 +613,37 @@ fn accept_loop_tcp(
     required_token: Option<String>,
     praca: Option<PracaStore>,
 ) {
-    listener
-        .set_nonblocking(true)
-        .expect("set_nonblocking on TcpListener");
+    #[cfg(feature = "bench-probes")]
+    let poll = tear_types::probes::active(tear_types::probes::Fault::AcceptPoll)
+        && listener.set_nonblocking(true).is_ok();
     loop {
+        let accepted = profile::accept_tcp(&listener, TcpRole::DaemonAccept);
+        #[cfg(feature = "bench-probes")]
+        if poll {
+            match &accepted {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                Ok((s, _)) => {
+                    let _ = s.stream.set_nonblocking(false);
+                }
+                Err(_) => {}
+            }
+        }
         if stop.load(Ordering::SeqCst) {
             debug!("accept loop (tcp): stop requested");
             return;
         }
-        match listener.accept() {
-            Ok((stream, peer)) => {
+        match accepted {
+            Ok((Profiled { stream, refused }, peer)) => {
                 debug!(peer = %peer, "tcp connection accepted");
+                if let Some(e) = refused {
+                    warn!(peer = %peer, error = %e, "TCP_NODELAY refused; this connection keeps Nagle on");
+                }
                 let inproc_for_conn = inproc.clone();
                 let config_for_conn = config.clone();
                 let audit_for_conn = audit.clone();
@@ -608,10 +652,6 @@ fn accept_loop_tcp(
                 let _ = thread::Builder::new()
                     .name("tear-daemon-conn-tcp".into())
                     .spawn(move || {
-                        // Per-connection: switch back to blocking
-                        // mode (set_nonblocking on TcpListener is
-                        // inherited by accepted TcpStream).
-                        let _ = stream.set_nonblocking(false);
                         if let Err(e) = serve_connection_full(
                             stream,
                             inproc_for_conn,
@@ -626,9 +666,6 @@ fn accept_loop_tcp(
                         }
                     });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
             Err(e) => {
                 error!(error = %e, "tcp accept failed");
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -642,18 +679,22 @@ fn accept_loop(
     stop: Arc<AtomicBool>,
     inproc: Arc<InProcess>,
     config: Arc<LiveConfig>,
-    _socket_path: PathBuf,
+    uds_buffer: UdsBuffer,
     audit: Option<AuditLog>,
     required_token: Option<String>,
     praca: Option<PracaStore>,
 ) {
-    for incoming in listener.incoming() {
+    loop {
+        let incoming = profile::accept_uds(&listener, uds_buffer, UdsRole::DaemonAccept);
         if stop.load(Ordering::SeqCst) {
             debug!("accept loop: stop requested");
             return;
         }
         match incoming {
-            Ok(stream) => {
+            Ok(Profiled { stream, refused }) => {
+                if let Some(e) = refused {
+                    warn!(%uds_buffer, error = %e, "the socket buffers were refused; this connection keeps the kernel's");
+                }
                 // shutai's attested arm, read BEFORE the connection is
                 // served: whatever the peer sends afterwards cannot
                 // influence what the kernel already told us. Derived here
@@ -775,7 +816,7 @@ pub fn serve_connection_full<S: io::Read + io::Write>(
 /// carries a kernel-attested uid while a hand-stitched stream honestly
 /// reports `remote()`.
 pub fn serve_connection_shutai<S: io::Read + io::Write>(
-    mut stream: S,
+    stream: S,
     inproc: Arc<InProcess>,
     config: Arc<LiveConfig>,
     audit: Option<AuditLog>,
@@ -783,6 +824,8 @@ pub fn serve_connection_shutai<S: io::Read + io::Write>(
     praca: Option<PracaStore>,
     shutai: Shutai,
 ) -> io::Result<()> {
+    let mut stream = BufferedStream::new(stream);
+    let mut published = Published::default();
     let mut authed = required_token.is_none();
     // #2 — per-connection client identity. Set by IdentifyClient;
     // read on SendKeys to enforce Leader policy.
@@ -806,7 +849,7 @@ pub fn serve_connection_shutai<S: io::Read + io::Write>(
         // Request variant a flag day. It no longer is, from this
         // build forward; daemons older than this still hang up,
         // which is why `tear-client`'s probe tolerates the loss.
-        let req: Request = match read_frame(&mut stream) {
+        let req: Request = match read_request(&mut stream, &mut published) {
             Ok(Framed::Msg(r)) => r,
             Ok(Framed::Undecodable { reason, len }) => {
                 warn!(
@@ -942,13 +985,44 @@ pub fn serve_connection_shutai<S: io::Read + io::Write>(
     }
 }
 
+#[derive(Default)]
+struct Published {
+    #[cfg(feature = "bench-probes")]
+    reads: u64,
+    #[cfg(feature = "bench-probes")]
+    writes: u64,
+}
+
+fn read_request<S: io::Read>(
+    stream: &mut BufferedStream<S>,
+    published: &mut Published,
+) -> io::Result<Framed<Request>> {
+    let framed = read_frame(stream);
+    publish_syscalls(published, stream);
+    if framed.is_ok() {
+        tear_types::probe!(DaemonRpcRequests);
+    }
+    framed
+}
+
+#[cfg(feature = "bench-probes")]
+fn publish_syscalls<S>(published: &mut Published, stream: &BufferedStream<S>) {
+    let (reads, writes) = (stream.reads(), stream.writes());
+    tear_types::probe!(DaemonRpcReads, reads - published.reads);
+    tear_types::probe!(DaemonRpcWrites, writes - published.writes);
+    (published.reads, published.writes) = (reads, writes);
+}
+
+#[cfg(not(feature = "bench-probes"))]
+fn publish_syscalls<S>(_: &mut Published, _: &BufferedStream<S>) {}
+
 fn write_response<S: io::Write>(stream: &mut S, resp: &Response) -> io::Result<()> {
     #[cfg(feature = "bench-probes")]
     if tear_types::probes::active(tear_types::probes::Fault::ResponseSizeUnchecked) {
         return tear_types::wire::write_msg_uncapped(stream, resp);
     }
-    match tear_types::wire::encode(resp) {
-        Ok(body) => tear_types::wire::write_frame(stream, &body),
+    match tear_types::wire::Frame::encode(resp) {
+        Ok(frame) => frame.write_to(stream),
         Err(e) => {
             let Some(len) = tear_types::wire::FrameTooLarge::of(&e) else {
                 return Err(e);
@@ -1326,6 +1400,7 @@ pub fn dispatch_with_shutai(
         }
         Request::ReloadConfig => match config.reload() {
             Ok(()) => {
+                read_once_keys_kept(inproc, &config.load());
                 inproc.set_scrollback_rows(config.load().scrollback.rows);
                 Response::Ok
             }
@@ -1348,6 +1423,7 @@ pub fn dispatch_with_shutai(
                             "SetConfig stored settings that NOTHING READS — they will not                              take effect"
                         );
                     }
+                    read_once_keys_kept(inproc, &cfg);
                     let hash = hash_str(&yaml);
                     inproc.set_scrollback_rows(cfg.scrollback.rows);
                     config.replace(cfg);
@@ -1496,6 +1572,17 @@ pub fn dispatch_with_shutai(
             resp
         }
         other => dispatch(inproc, audit_every_key(audit, other)),
+    }
+}
+
+fn read_once_keys_kept(inproc: &InProcess, cfg: &tear_config::TearConfig) {
+    let applied = inproc.uds_buffer();
+    if cfg.transport.uds_buffer != applied {
+        warn!(
+            stored = %cfg.transport.uds_buffer,
+            applied = %applied,
+            "transport.uds_buffer is read once at start: the new value is stored and takes effect at the next daemon start; every socket keeps the applied one until then"
+        );
     }
 }
 
@@ -2234,6 +2321,27 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let handle = start_tcp(addr, inproc).expect("loopback needs no token");
         handle.stop();
+    }
+
+    #[test]
+    fn a_tcp_daemon_blocks_in_accept_serves_and_stops_on_its_self_connect() {
+        let inproc = Arc::new(InProcess::new());
+        let handle = start_tcp("127.0.0.1:0".parse().unwrap(), inproc).unwrap();
+        let Listening::Tcp(addr) = handle.listening.clone() else {
+            panic!("a TCP daemon listens on TCP");
+        };
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write_msg(&mut s, &Request::ListSessions).unwrap();
+        let resp: Response = tear_types::wire::read_msg(&mut s).unwrap();
+        assert!(matches!(resp, Response::Sessions(v) if v.is_empty()));
+        let t0 = std::time::Instant::now();
+        handle.stop();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "stop waited {:?}",
+            t0.elapsed()
+        );
+        assert!(std::net::TcpStream::connect(addr).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use tear_client::Transport;
 use tear_config::SessionDurability;
+use tear_types::wire::socket::{SocketRole, TcpRole, UdsRole};
 use tear_types::{Durability, HostRole};
 
 tear_types::closed_vocabulary! {
@@ -24,6 +25,7 @@ pub const LANDED: &[Rung] = &[
     Rung::R5,
     Rung::R6,
     Rung::R7,
+    Rung::R8,
     Rung::R10,
 ];
 
@@ -214,6 +216,8 @@ tear_types::closed_vocabulary! {
         PlainKeyEcho => "plain-key-echo",
         PageCacheSeries => "page-cache-series",
         BoundNewSession => "bound-new-session",
+        UdsConnectSubscribe => "uds-connect-subscribe",
+        TcpConnectSubscribe => "tcp-connect-subscribe",
     }
 }
 
@@ -248,6 +252,7 @@ impl Floor {
                 Floor::WakeIdle,
                 Floor::PtyEcho,
             ],
+            Floor::TcpConnectSubscribe => &[Floor::UdsConnectSubscribe, Floor::TcpRoundTrip],
             _ => &[],
         }
     }
@@ -256,14 +261,16 @@ impl Floor {
     pub const fn source(self) -> FloorSource {
         match self {
             Floor::Present | Floor::ParkedWindow => FloorSource::Mado,
-            Floor::PlainKeyEcho | Floor::PageCacheSeries | Floor::BoundNewSession => {
-                FloorSource::SameRunControl
-            }
+            Floor::PlainKeyEcho
+            | Floor::PageCacheSeries
+            | Floor::BoundNewSession
+            | Floor::UdsConnectSubscribe => FloorSource::SameRunControl,
             Floor::EchoEmbedded
             | Floor::EchoDaemon
             | Floor::EchoHeld
             | Floor::EchoDaemonIdle
-            | Floor::EchoHeldIdle => FloorSource::Composite,
+            | Floor::EchoHeldIdle
+            | Floor::TcpConnectSubscribe => FloorSource::Composite,
             Floor::ScreenParse => FloorSource::Probe,
             _ => FloorSource::Primitive,
         }
@@ -417,6 +424,8 @@ metrics! {
     replays => Replays, "replays", "history replays per attach";
     modes => Modes, "modes", "ModeSet fields that differ from the authority's after a replay";
     authorities => Authorities, "authorities", "daemons a held pane still takes input through after a second daemon on the same store adopts it: exactly one, so none and two are both red";
+    syscalls => Syscalls, "syscalls", "daemon read and write syscalls per request on a request connection, the end-of-stream read excluded";
+    sockets => Sockets, "sockets", "tear sockets of one role whose getsockopt reads under the profile: a UDS with SO_SNDBUF or SO_RCVBUF under 256 KiB, a TCP socket with Nagle on; a role never observed counts as one";
 }
 
 tear_types::closed_vocabulary! {
@@ -443,6 +452,8 @@ tear_types::closed_vocabulary! {
         WakeOff => "wake-off",
         ReplayModesUnadvertised => "replay-modes-unadvertised",
         ModelessReplay => "modeless-replay",
+        Nagle => "nagle",
+        AcceptPoll => "accept-poll",
     }
 }
 
@@ -462,8 +473,7 @@ impl Control {
             | Control::JournalWriteAhead
             | Control::CursorKeysViaRpc
             | Control::PaneFatePoll
-            | Control::UdsBufferOsDefault
-            | Control::TwoWriteFraming => ControlKind::KeptConfiguration,
+            | Control::UdsBufferOsDefault => ControlKind::KeptConfiguration,
             Control::OldSplitter => ControlKind::BenchOnly,
             Control::ArrayEncoder
             | Control::MuteSink
@@ -479,7 +489,10 @@ impl Control {
             | Control::StoreLeaseOff
             | Control::WakeOff
             | Control::ReplayModesUnadvertised
-            | Control::ModelessReplay => ControlKind::Fault,
+            | Control::ModelessReplay
+            | Control::TwoWriteFraming
+            | Control::Nagle
+            | Control::AcceptPoll => ControlKind::Fault,
         }
     }
 
@@ -493,7 +506,10 @@ impl Control {
             | Control::ModelessReplay => Rung::R5,
             Control::PaneFatePoll | Control::WakeOff => Rung::R10,
             Control::ArrayEncoder => Rung::R6,
-            Control::UdsBufferOsDefault | Control::TwoWriteFraming => Rung::R8,
+            Control::UdsBufferOsDefault
+            | Control::TwoWriteFraming
+            | Control::Nagle
+            | Control::AcceptPoll => Rung::R8,
             Control::MuteSink | Control::StoreLeaseOff => Rung::R4,
             Control::LeaseOff => Rung::R42,
             Control::SnapshotHistoryAll => Rung::R9,
@@ -526,8 +542,18 @@ impl Control {
             Control::ArrayEncoder => {
                 "byte payloads as CBOR integer arrays, 2,042 B per 1 KiB frame of the harness's log text (2,050 for F-f's payload) and 724.7 µs per 64 KiB round trip (F-f): the only behaviour before R6; the fault restores it in tear-types' own encoder"
             }
-            Control::UdsBufferOsDefault => "8 KiB AF_UNIX buffers (net.local.stream.sendspace)",
-            Control::TwoWriteFraming => "a length write, then a body write (S wire.rs:523-533)",
+            Control::UdsBufferOsDefault => {
+                "transport.uds_buffer: os-default, the kernel's AF_UNIX buffers on the daemon's accepts, holder links and probes, the tear CLI's and MCP server's dials, the bridge's dial and tearbench's own client: 8 KiB on macOS (net.local.stream.sendspace, F), 208 KiB on a stock Linux (net.core.wmem_default); every tear UDS before R8. A holder's own end keeps the profile, and mado's dials keep it until mado passes its own value"
+            }
+            Control::TwoWriteFraming => {
+                "a length write, then a body write, for every frame tear-types writes (S wire.rs write_uncapped at v0.1.40): with the daemon's header and body read apart (S daemon lib.rs:809) a request costs it 4 syscalls; the fault restores the writes"
+            }
+            Control::Nagle => {
+                "no TCP_NODELAY on any tear TCP socket (S at v0.1.40): 5 of 5 daemon accepts and 4 of 4 dials read Nagle on; the fault skips the option on both ends. It costs no measured time on this path: with one write a frame and a blocking accept, TCP connect to the replay frame read 1.07 ms with the fault on the daemon (1.07 ms with two writes a frame too) against 1.11 ms clean, p50, n=30, the same run root (2026-10-08), because fresh loopback connections are acknowledged promptly; the 29.6 / 53.6 ms (H) is the accept poll's"
+            }
+            Control::AcceptPoll => {
+                "the TCP accept loop polls a nonblocking listener every 50 ms (S daemon lib.rs:592-635 at v0.1.40): ~20 timer wakeups a second while idle, and every connection, the control connection and each subscription's, waits for the next poll — TCP connect 29.6 ms and subscribe 53.6 ms (H). The fault alone restores it: connect 29.8 ms, subscribe 59.1 ms, the replay frame 88.8 ms after the connect began (p50, n=30) and +18.6 idle wakeups a second (2026-10-08), where the pre-R8 binary read 29.8 / 57.7 / 88.3 ms"
+            }
             Control::MuteSink => {
                 "a failed sink is dropped while its socket stays open, as every holder before R4 does (S holder.rs:181-183 at v0.1.34)"
             }
@@ -986,5 +1012,18 @@ product_rows! {
         tear_types::probes::Fault::ArrayEncoder => Control::ArrayEncoder,
         tear_types::probes::Fault::ReplayModesUnadvertised => Control::ReplayModesUnadvertised,
         tear_types::probes::Fault::ModelessReplay => Control::ModelessReplay,
+        tear_types::probes::Fault::TwoWriteFraming => Control::TwoWriteFraming,
+        tear_types::probes::Fault::Nagle => Control::Nagle,
+        tear_types::probes::Fault::AcceptPoll => Control::AcceptPoll,
+    }
+}
+
+product_rows! {
+    pub fn socket_case(SocketRole) -> Case {
+        SocketRole::Uds(UdsRole::DaemonAccept | UdsRole::ClientDial) => Case::C2,
+        SocketRole::Uds(UdsRole::HolderAccept | UdsRole::HolderDial) => Case::C4,
+        SocketRole::Uds(UdsRole::BridgeDial) => Case::C6(Remote::WsBridge),
+        SocketRole::Tcp(TcpRole::DaemonAccept | TcpRole::ClientDial) => Case::C6(Remote::Tcp),
+        SocketRole::Tcp(TcpRole::BridgeAccept | TcpRole::BridgeDial) => Case::C6(Remote::WsBridge),
     }
 }

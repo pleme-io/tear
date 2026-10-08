@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tear_client::Transport;
+use tear_types::wire::socket::{self as profile, Profiled, TcpRole, UdsBuffer, UdsRole};
 use tracing::{debug, error, info, warn};
 use tungstenite::Message;
 
@@ -53,6 +54,7 @@ pub struct BridgeConfig {
     pub listen: SocketAddr,
     /// Where to dial the tear-daemon. UDS path or `tcp://host:port`.
     pub tear: Transport,
+    pub uds_buffer: UdsBuffer,
 }
 
 /// Handle to a running bridge — holds the stop flag and the
@@ -102,10 +104,11 @@ pub fn start(cfg: BridgeConfig) -> Result<BridgeHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_accept = stop.clone();
     let tear_for_accept = cfg.tear.clone();
+    let uds_buffer = cfg.uds_buffer;
 
     let accept = thread::Builder::new()
         .name("tear-ws-bridge-accept".into())
-        .spawn(move || accept_loop(listener, stop_for_accept, tear_for_accept))?;
+        .spawn(move || accept_loop(listener, stop_for_accept, tear_for_accept, uds_buffer))?;
 
     Ok(BridgeHandle {
         stop,
@@ -114,21 +117,29 @@ pub fn start(cfg: BridgeConfig) -> Result<BridgeHandle> {
     })
 }
 
-fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, tear: Transport) {
+fn accept_loop(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    tear: Transport,
+    uds_buffer: UdsBuffer,
+) {
     loop {
         if stop.load(Ordering::SeqCst) {
             debug!("ws-bridge accept loop: stop requested");
             return;
         }
-        match listener.accept() {
-            Ok((stream, peer)) => {
+        match profile::accept_tcp(&listener, TcpRole::BridgeAccept) {
+            Ok((Profiled { stream, refused }, peer)) => {
                 debug!(peer = %peer, "ws connection accepted");
+                if let Some(e) = refused {
+                    warn!(peer = %peer, error = %e, "TCP_NODELAY refused; this connection keeps Nagle on");
+                }
                 let tear_for_conn = tear.clone();
                 let _ = thread::Builder::new()
                     .name("tear-ws-bridge-conn".into())
                     .spawn(move || {
                         let _ = stream.set_nonblocking(false);
-                        if let Err(e) = serve_ws_connection(stream, tear_for_conn) {
+                        if let Err(e) = serve_ws_connection(stream, tear_for_conn, uds_buffer) {
                             warn!(error = %e, "ws connection ended");
                         }
                     });
@@ -146,14 +157,24 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, tear: Transport) {
 
 /// Handle one WS connection: upgrade, open a tear connection,
 /// then run two byte pumps until either side disconnects.
-fn serve_ws_connection(tcp: TcpStream, tear: Transport) -> Result<()> {
+fn serve_ws_connection(tcp: TcpStream, tear: Transport, uds_buffer: UdsBuffer) -> Result<()> {
     let ws = tungstenite::accept(tcp)?;
     // Dial the upstream tear daemon. The bridge gets its own
     // connection per WS client so sessions are isolated.
-    let backend = match &tear {
-        Transport::Unix(p) => TearStream::Unix(std::os::unix::net::UnixStream::connect(p)?),
-        Transport::Tcp(addr) => TearStream::Tcp(TcpStream::connect(addr)?),
+    let (backend, refused) = match &tear {
+        Transport::Unix(p) => {
+            let Profiled { stream, refused } =
+                profile::connect_uds(p, uds_buffer, UdsRole::BridgeDial)?;
+            (TearStream::Unix(stream), refused)
+        }
+        Transport::Tcp(addr) => {
+            let Profiled { stream, refused } = profile::connect_tcp(addr, TcpRole::BridgeDial)?;
+            (TearStream::Tcp(stream), refused)
+        }
     };
+    if let Some(e) = refused {
+        warn!(tear = %tear.display_string(), %uds_buffer, error = %e, "the tear dial's socket options were refused; this connection keeps the kernel's");
+    }
     pump(ws, backend)
 }
 
@@ -291,6 +312,7 @@ mod tests {
         let bridge = start(BridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             tear: Transport::Unix(sock.clone()),
+            uds_buffer: UdsBuffer::default(),
         })
         .expect("bridge");
         std::thread::sleep(Duration::from_millis(50));

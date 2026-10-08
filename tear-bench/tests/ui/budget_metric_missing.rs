@@ -37,5 +37,7 @@ fn main() {
         replays: N,
         modes: N,
         authorities: N,
+        syscalls: N,
+        sockets: N,
     };
 }

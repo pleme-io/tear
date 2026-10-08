@@ -10,15 +10,23 @@ use tear_client::Transport;
 use tear_config::SessionDurability;
 use tear_types::{Durability, HostRole};
 
-const PENDING_CELLS: usize = 54;
+const PENDING_CELLS: usize = 53;
+const TCP_CONNECT_K: f64 = 5.0;
+const TCP_IDLE_EXTRA: u64 = 2;
 const BUDGETED_CELLS: &[(Case, Metric)] = &[
     (Case::C2, Metric::WireBytes),
     (Case::C2, Metric::Encodes),
+    (Case::C2, Metric::Syscalls),
+    (Case::C2, Metric::Sockets),
     (Case::C3, Metric::Rpcs),
     (Case::C3, Metric::Present),
     (Case::C3, Metric::Loss),
     (Case::C4, Metric::Loss),
+    (Case::C4, Metric::Sockets),
+    (Case::C6(Remote::Tcp), Metric::RoundTrip),
+    (Case::C6(Remote::Tcp), Metric::IdleWakeups),
     (Case::C6(Remote::Tcp), Metric::Loss),
+    (Case::C6(Remote::Tcp), Metric::Sockets),
     (Case::C7(Handover::Attach), Metric::Replays),
     (Case::C7(Handover::Attach), Metric::Modes),
     (Case::C7(Handover::Readopt), Metric::Authorities),
@@ -58,6 +66,7 @@ fn every_cell_is_pending_or_not_applicable_until_its_rung_lands() {
             Rung::R5,
             Rung::R6,
             Rung::R7,
+            Rung::R8,
             Rung::R10
         ]
     );
@@ -107,6 +116,15 @@ fn every_cell_is_pending_or_not_applicable_until_its_rung_lands() {
             (Case::C12(Input::Keys), Metric::Rpcs) => Budget::Count { max: 1 },
             (Case::C12(Input::Keys), Metric::WireBytes) => Budget::Bytes {
                 max: tear_bench::matrix::SEND_KEYS_FRAMES,
+            },
+            (Case::C2, Metric::Syscalls) => Budget::Count { max: 2 },
+            (Case::C6(Remote::Tcp), Metric::RoundTrip) => Budget::Floor {
+                floor: Floor::TcpConnectSubscribe,
+                stat: Stat::P50,
+                k: TCP_CONNECT_K,
+            },
+            (Case::C6(Remote::Tcp), Metric::IdleWakeups) => Budget::Count {
+                max: TCP_IDLE_EXTRA,
             },
             _ => Budget::Count { max: 0 },
         };
@@ -514,4 +532,126 @@ fn a_loud_host_still_grades_a_control_s_count_cells() {
     assert_eq!(run(2_042.0, 724_729.2, Ok(())).0, ControlRun::Reddened);
     assert_eq!(run(1_042.0, 724_729.2, Ok(())).0, ControlRun::Failed);
     assert_eq!(run(2_042.0, 4_175.0, Ok(())).0, ControlRun::Failed);
+}
+
+#[test]
+fn r8_s_controls_redden_exactly_their_cells() {
+    let sockets = |case| Cell::new(case, Metric::Sockets);
+    let syscalls = Cell::new(Case::C2, Metric::Syscalls);
+    let connect = Cell::new(Case::C6(Remote::Tcp), Metric::RoundTrip);
+    let idle = Cell::new(Case::C6(Remote::Tcp), Metric::IdleWakeups);
+    let tcp = sockets(Case::C6(Remote::Tcp));
+    assert_eq!(
+        red_set(Control::UdsBufferOsDefault),
+        vec![sockets(Case::C2), sockets(Case::C4)]
+    );
+    assert_eq!(red_set(Control::TwoWriteFraming), vec![syscalls]);
+    assert_eq!(red_set(Control::Nagle), vec![tcp]);
+    assert_eq!(red_set(Control::AcceptPoll), vec![connect, idle]);
+    assert_eq!(
+        Control::UdsBufferOsDefault.kind(),
+        ControlKind::KeptConfiguration
+    );
+    for c in [
+        Control::TwoWriteFraming,
+        Control::Nagle,
+        Control::AcceptPoll,
+    ] {
+        assert_eq!(c.kind(), ControlKind::Fault, "{}", c.name());
+    }
+    for c in [
+        Control::UdsBufferOsDefault,
+        Control::TwoWriteFraming,
+        Control::Nagle,
+        Control::AcceptPoll,
+    ] {
+        assert_eq!(c.rung(), Rung::R8);
+    }
+    let floors = FloorSet::default();
+    let pre = Preconditions::met(1);
+    let read = |cell: Cell, v: &[f64]| derive(cell.budget(), v, &floors, &pre);
+    assert!(matches!(read(syscalls, &[2.0]), Verdict::Within { .. }));
+    assert!(read(syscalls, &[3.0]).is_red(), "two writes a response");
+    assert!(
+        read(syscalls, &[4.0]).is_red(),
+        "today: a header and a body each way"
+    );
+    assert!(
+        tear_bench::verdict::audit_control(
+            Control::TwoWriteFraming,
+            &[(syscalls, read(syscalls, &[3.0]))]
+        )
+        .is_ok()
+    );
+    assert!(
+        tear_bench::verdict::audit_control(
+            Control::TwoWriteFraming,
+            &[(syscalls, read(syscalls, &[2.0]))]
+        )
+        .is_err()
+    );
+    let os_default = [
+        (sockets(Case::C2), read(sockets(Case::C2), &[0.0, 7.0])),
+        (sockets(Case::C4), read(sockets(Case::C4), &[0.0, 2.0])),
+    ];
+    assert!(tear_bench::verdict::audit_control(Control::UdsBufferOsDefault, &os_default).is_ok());
+    let sized = [
+        (sockets(Case::C2), read(sockets(Case::C2), &[0.0, 0.0])),
+        (sockets(Case::C4), read(sockets(Case::C4), &[0.0, 0.0])),
+    ];
+    assert!(
+        sized
+            .iter()
+            .all(|(_, v)| matches!(v, Verdict::Within { .. }))
+    );
+    assert!(tear_bench::verdict::audit_control(Control::UdsBufferOsDefault, &sized).is_err());
+    assert!(read(idle, &[20.0]).is_red());
+    assert!(matches!(read(idle, &[0.4]), Verdict::Within { .. }));
+    let mut timed = FloorSet::default();
+    timed.add(Floor::UdsConnectSubscribe, [550_000.0; 30]);
+    timed.add(Floor::TcpRoundTrip, [14_500.0; 30]);
+    let at = |ns: f64| derive(connect.budget(), &[ns; 30], &timed, &Preconditions::met(20));
+    assert!(matches!(at(620_000.0), Verdict::Within { .. }));
+    let polled = at(88_800_000.0);
+    assert!(polled.is_red());
+    assert!(
+        tear_bench::verdict::audit_control(
+            Control::AcceptPoll,
+            &[(connect, polled), (idle, read(idle, &[18.6]))]
+        )
+        .is_ok()
+    );
+    assert!(
+        tear_bench::verdict::audit_control(
+            Control::AcceptPoll,
+            &[(connect, at(1_070_000.0)), (idle, read(idle, &[18.6]))]
+        )
+        .is_err(),
+        "a poll that no longer stalls the connect fails its control"
+    );
+    assert!(
+        tear_bench::verdict::audit_control(Control::Nagle, &[(tcp, read(tcp, &[5.0]))]).is_ok()
+    );
+    assert!(
+        tear_bench::verdict::audit_control(Control::Nagle, &[(tcp, read(tcp, &[0.0]))]).is_err()
+    );
+}
+
+#[test]
+fn every_socket_role_lands_in_a_row_that_grades_it_or_names_its_rung() {
+    use tear_bench::matrix::socket_case;
+    use tear_types::wire::socket::SocketRole;
+    for role in SocketRole::all() {
+        let cell = Cell::new(socket_case(role), Metric::Sockets);
+        assert!(
+            matches!(
+                cell.budget(),
+                Budget::Count { max: 0 } | Budget::Pending { .. }
+            ),
+            "{} lands in {}, which reads {:?}",
+            role.name(),
+            cell.name(),
+            cell.budget()
+        );
+    }
 }

@@ -9,6 +9,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tear_client::{Client, Transport};
 use tear_types::MultiplexerControl;
+use tear_types::wire::socket::UdsBuffer;
 
 use super::isolation::{self, FORBID_ENV};
 use super::{Harness, procs};
@@ -29,6 +30,8 @@ pub struct Daemon {
     pub auth_token: Option<String>,
     pub log: PathBuf,
     pub daemon_dump_rows: usize,
+    pub probe_rows: Vec<(String, String)>,
+    pub uds_buffer: UdsBuffer,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,6 +41,7 @@ pub struct Options {
     pub auth_token: Option<String>,
     pub holder_program: Option<PathBuf>,
     pub socket_suffix: Option<String>,
+    pub uds_buffer: Option<UdsBuffer>,
 }
 
 pub const AUTH_TOKEN_ENV: &str = "TEARBENCH_AUTH_TOKEN";
@@ -133,12 +137,14 @@ impl Daemon {
         transport: &Transport,
         label: &str,
         auth_token: Option<&str>,
+        uds_buffer: UdsBuffer,
     ) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            match Client::connect_transport_with_auth(
+            match Client::connect_transport_profiled(
                 transport.clone(),
                 auth_token.map(str::to_string),
+                uds_buffer,
             ) {
                 Ok(c) => {
                     let version = c.capabilities().version().map(str::to_string);
@@ -203,6 +209,12 @@ impl Daemon {
             yaml.push_str(AUTH_TOKEN_ENV);
             yaml.push('\n');
         }
+        let uds_buffer = opts.uds_buffer.unwrap_or_default();
+        if let Some(b) = opts.uds_buffer {
+            yaml.push_str("transport:\n  uds_buffer: ");
+            yaml.push_str(&b.to_string());
+            yaml.push('\n');
+        }
         fs::write(iso.join("config").join("tear").join("tear.yaml"), yaml)?;
         let socket_dir = PathBuf::from("run").join(
             opts.socket_suffix
@@ -237,6 +249,7 @@ impl Daemon {
             &transport,
             &label,
             opts.auth_token.as_deref(),
+            uds_buffer,
         )?;
         let ready_after = t0.elapsed();
         h.log(&format!(
@@ -256,11 +269,17 @@ impl Daemon {
             auth_token: opts.auth_token.clone(),
             log: log_path,
             daemon_dump_rows: 0,
+            probe_rows: Vec::new(),
+            uds_buffer,
         })
     }
 
     pub fn client(&self) -> io::Result<Client> {
-        Client::connect_transport_with_auth(self.transport.clone(), self.auth_token.clone())
+        Client::connect_transport_profiled(
+            self.transport.clone(),
+            self.auth_token.clone(),
+            self.uds_buffer,
+        )
     }
 
     #[must_use]
@@ -424,6 +443,7 @@ impl Daemon {
             if role == "daemon" {
                 self.daemon_dump_rows += 1;
             }
+            self.probe_rows.push((role.clone(), line.clone()));
             let mut cols = line.split('\t');
             let (Some(kind), Some(name), Some(value)) = (cols.next(), cols.next(), cols.next())
             else {

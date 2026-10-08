@@ -566,6 +566,17 @@ fn main() -> Result<()> {
     }
 }
 
+pub(crate) fn dial(
+    transport: tear_client::Transport,
+    auth_token: Option<String>,
+) -> std::io::Result<tear_client::Client> {
+    tear_client::Client::connect_transport_profiled(
+        transport,
+        auth_token,
+        tear_config::TransportConfig::read_once().uds_buffer,
+    )
+}
+
 /// Common daemon-connect helper for every subcommand that routes
 /// through the running daemon. Extracts the repetitive
 /// "resolve socket → connect → error-message-with-hint" pattern.
@@ -601,17 +612,14 @@ fn connect_to_daemon(
     let auth_token = std::env::var("TEAR_AUTH_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut client =
-        tear_client::Client::connect_transport_with_auth(transport.clone(), auth_token).map_err(
-            |e| {
-                anyhow::anyhow!(
-                    "tear-daemon not reachable at {}: {}\nStart it with: tear daemon \
+    let mut client = dial(transport.clone(), auth_token).map_err(|e| {
+        anyhow::anyhow!(
+            "tear-daemon not reachable at {}: {}\nStart it with: tear daemon \
              (or enable the launchd/systemd user unit via the tear flake's HM module)",
-                    transport.display_string(),
-                    e
-                )
-            },
-        )?;
+            transport.display_string(),
+            e
+        )
+    })?;
     // #2 — opt-in client identity for Leader policy. Parse as u64;
     // an unparseable value is operator misconfiguration and bubbles
     // up as a clear anyhow error.
@@ -1713,7 +1721,7 @@ fn cmd_status(socket: Option<std::path::PathBuf>, json: bool, quiet: bool) -> Re
     // the one that answers "what is actually serving me".
     let version = env!("CARGO_PKG_VERSION");
 
-    let probe = tear_client::Client::connect_transport(transport);
+    let probe = dial(transport, None);
     match probe {
         Ok(client) => {
             let sessions = client.list_sessions().unwrap_or_default();
@@ -1835,7 +1843,7 @@ fn cmd_render(backend: Backend) -> Result<()> {
 fn cmd_attach(target: Option<String>, socket: Option<std::path::PathBuf>) -> Result<()> {
     let _ = target; // future: dial-target selection (named session, last, etc.)
     let socket_path = socket.unwrap_or_else(tear_types::wire::default_socket_path);
-    let client = tear_client::Client::connect(&socket_path).map_err(|e| {
+    let client = dial(tear_client::Transport::Unix(socket_path.clone()), None).map_err(|e| {
         anyhow::anyhow!(
             "tear-daemon not reachable at {}: {}\nStart it with: tear daemon",
             socket_path.display(),
@@ -1863,7 +1871,7 @@ fn cmd_attach(target: Option<String>, socket: Option<std::path::PathBuf>) -> Res
 
 fn cmd_snapshot(pane: &str, socket: Option<std::path::PathBuf>) -> Result<()> {
     let socket_path = socket.unwrap_or_else(tear_types::wire::default_socket_path);
-    let client = tear_client::Client::connect(&socket_path).map_err(|e| {
+    let client = dial(tear_client::Transport::Unix(socket_path.clone()), None).map_err(|e| {
         anyhow::anyhow!(
             "tear-daemon not reachable at {}: {}",
             socket_path.display(),
@@ -1911,6 +1919,7 @@ fn cmd_daemon(socket: Option<std::path::PathBuf>, tcp: Option<std::net::SocketAd
         let socket_path = socket.unwrap_or_else(tear_types::wire::default_socket_path);
         let live = Arc::new(tear_config::LiveConfig::default());
         inproc.set_socket_path(socket_path.clone());
+        inproc.set_uds_buffer(live.load().transport.uds_buffer);
         tear_daemon::durability::enable_and_restore(
             &inproc,
             &live.load().sessions,

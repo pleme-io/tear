@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use makimono::PaneDir;
 use parking_lot::{Condvar, Mutex};
+use tear_types::wire::socket::{self as profile, UdsBuffer, UdsRole};
 
 use crate::args::HoldArgs;
 use crate::authority::{Authority, Verdict};
@@ -46,6 +47,7 @@ pub struct Revival {
     pub program: HoldProgram,
     pub args: HoldArgs,
     pub env: Vec<(String, String)>,
+    pub uds_buffer: UdsBuffer,
 }
 
 pub type OnBytes = Box<dyn FnMut(&[u8]) + Send>;
@@ -66,6 +68,7 @@ struct Link {
     arrived: Condvar,
     healthy_at: Mutex<Option<Instant>>,
     socket: PathBuf,
+    uds_buffer: UdsBuffer,
     authority: Authority,
 }
 
@@ -104,7 +107,7 @@ impl Link {
     }
 
     fn probe(&self) -> Health {
-        let Ok(mut stream) = UnixStream::connect(&self.socket) else {
+        let Ok(mut stream) = dial(&self.socket, self.uds_buffer) else {
             return Health::Unknown;
         };
         let Ok(journaled) = status_end(&mut stream) else {
@@ -182,7 +185,7 @@ impl HeldPty {
     ) -> io::Result<Self> {
         authority.require()?;
         spawn_holder(&revival)?;
-        let stream = connect_when_ready(&revival.args.socket, READY_DEADLINE)?;
+        let stream = connect_when_ready(&revival.args.socket, revival.uds_buffer, READY_DEADLINE)?;
         Self::start(stream, revival, authority, on_bytes, on_exit)
     }
 
@@ -193,13 +196,13 @@ impl HeldPty {
         on_exit: OnExit,
     ) -> io::Result<Self> {
         authority.require()?;
-        let stream = UnixStream::connect(&revival.args.socket)?;
+        let stream = dial(&revival.args.socket, revival.uds_buffer)?;
         Self::start(stream, revival, authority, on_bytes, on_exit)
     }
 
     #[must_use]
-    pub fn probe(socket: &Path) -> bool {
-        let Ok(mut stream) = UnixStream::connect(socket) else {
+    pub fn probe(socket: &Path, uds_buffer: UdsBuffer) -> bool {
+        let Ok(mut stream) = dial(socket, uds_buffer) else {
             return false;
         };
         let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -223,6 +226,7 @@ impl HeldPty {
             arrived: Condvar::new(),
             healthy_at: Mutex::new(None),
             socket: revival.args.socket.clone(),
+            uds_buffer: revival.uds_buffer,
             authority: authority.clone(),
         });
         let (edges, inbox) = sync_channel(1);
@@ -374,7 +378,7 @@ fn repair(
 ) -> io::Result<(UnixStream, UnixStream)> {
     for _ in 0..RECONNECT_TRIES {
         authority.require()?;
-        if let Ok(stream) = UnixStream::connect(&revival.args.socket) {
+        if let Ok(stream) = dial(&revival.args.socket, revival.uds_buffer) {
             if let Ok(pair) = handshake(stream, *next, authority.declared()) {
                 return Ok(pair);
             }
@@ -407,9 +411,10 @@ fn repair(
         program: revival.program.clone(),
         args,
         env: revival.env.clone(),
+        uds_buffer: revival.uds_buffer,
     };
     spawn_holder(&revived)?;
-    let mut stream = connect_when_ready(&revived.args.socket, READY_DEADLINE)?;
+    let mut stream = connect_when_ready(&revived.args.socket, revived.uds_buffer, READY_DEADLINE)?;
     let end = status_end(&mut stream)?;
     if end < *next {
         *next = end;
@@ -441,10 +446,22 @@ fn spawn_holder(revival: &Revival) -> io::Result<()> {
     Ok(())
 }
 
-fn connect_when_ready(socket: &Path, deadline: Duration) -> io::Result<UnixStream> {
+fn dial(socket: &Path, uds_buffer: UdsBuffer) -> io::Result<UnixStream> {
+    let profiled = profile::connect_uds(socket, uds_buffer, UdsRole::HolderDial)?;
+    if let Some(e) = profiled.refused {
+        tracing::warn!(socket = %socket.display(), %uds_buffer, error = %e, "tamotsu: the holder link's socket buffers were refused; it keeps the kernel's");
+    }
+    Ok(profiled.stream)
+}
+
+fn connect_when_ready(
+    socket: &Path,
+    uds_buffer: UdsBuffer,
+    deadline: Duration,
+) -> io::Result<UnixStream> {
     let until = Instant::now() + deadline;
     loop {
-        match UnixStream::connect(socket) {
+        match dial(socket, uds_buffer) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= until => return Err(e),
             Err(_) => thread::sleep(Duration::from_millis(10)),

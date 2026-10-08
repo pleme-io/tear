@@ -116,6 +116,7 @@ pub struct InProcess {
     /// were built with — a live change applies to the next pane, which is the
     /// honest contract for a per-grid allocation.
     scrollback_rows: Arc<RwLock<usize>>,
+    uds_buffer: Arc<RwLock<tear_types::wire::socket::UdsBuffer>>,
     durable: Arc<RwLock<Option<Durable>>>,
     persister_started: Arc<std::sync::atomic::AtomicBool>,
     restored: Arc<std::sync::atomic::AtomicBool>,
@@ -139,6 +140,7 @@ impl InProcess {
             socket_path: Arc::new(RwLock::new(None)),
             spawn_env: Arc::new(RwLock::new(tear_types::SpawnEnv::none())),
             scrollback_rows: Arc::new(RwLock::new(crate::pane_grid::DEFAULT_SCROLLBACK_ROWS)),
+            uds_buffer: Arc::new(RwLock::new(tear_types::wire::socket::UdsBuffer::default())),
             durable: Arc::new(RwLock::new(None)),
             persister_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             restored: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -153,6 +155,15 @@ impl InProcess {
     /// [`Self::set_spawn_env`].
     pub fn set_scrollback_rows(&self, rows: usize) {
         *self.scrollback_rows.write() = rows;
+    }
+
+    pub fn set_uds_buffer(&self, buffer: tear_types::wire::socket::UdsBuffer) {
+        *self.uds_buffer.write() = buffer;
+    }
+
+    #[must_use]
+    pub fn uds_buffer(&self) -> tear_types::wire::socket::UdsBuffer {
+        *self.uds_buffer.read()
     }
 
     /// Set the embedder's typed env + cwd override, applied to every

@@ -11,6 +11,7 @@ use engate_attach::{Producer, ReplaySource};
 use tear_client::engate_producer::{PaneProducer, keys_read_the_mirror};
 use tear_client::{Client, SubscribeHandle, Transport};
 use tear_core::InProcess;
+use tear_types::wire::socket::UdsBuffer;
 use tear_types::wire::{Request, Response, write_msg};
 use tear_types::{MultiplexerControl, PaneId, SessionId, SessionSource};
 
@@ -29,6 +30,7 @@ pub struct Rig {
     pub label: String,
     pub daemon_pid: Option<i32>,
     pub auth: Option<String>,
+    pub uds_buffer: UdsBuffer,
     sessions: Mutex<Vec<SessionId>>,
     cursor_keys_via_rpc: AtomicBool,
     snapshot_replay: AtomicBool,
@@ -51,6 +53,7 @@ impl Rig {
             label: label.to_string(),
             daemon_pid: None,
             auth: None,
+            uds_buffer: UdsBuffer::default(),
             sessions: Mutex::new(Vec::new()),
             cursor_keys_via_rpc: AtomicBool::new(false),
             snapshot_replay: AtomicBool::new(false),
@@ -72,6 +75,7 @@ impl Rig {
             label: label.to_string(),
             daemon_pid: Some(pid),
             auth: None,
+            uds_buffer: UdsBuffer::default(),
             sessions: Mutex::new(Vec::new()),
             cursor_keys_via_rpc: AtomicBool::new(false),
             snapshot_replay: AtomicBool::new(false),
@@ -123,6 +127,12 @@ impl Rig {
     }
 
     #[must_use]
+    pub fn with_uds_buffer(mut self, buffer: UdsBuffer) -> Self {
+        self.uds_buffer = buffer;
+        self
+    }
+
+    #[must_use]
     pub fn runtime(&self) -> Runtime {
         match self.backend {
             Backend::Embedded(_) => Runtime::Embedded,
@@ -151,7 +161,7 @@ impl Rig {
             .transport
             .clone()
             .ok_or_else(|| io::Error::other("an embedded rig has no transport"))?;
-        Client::connect_transport_with_auth(t, self.auth.clone()).map(Arc::new)
+        Client::connect_transport_profiled(t, self.auth.clone(), self.uds_buffer).map(Arc::new)
     }
 
     pub fn new_pane(

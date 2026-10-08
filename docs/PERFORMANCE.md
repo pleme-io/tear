@@ -1298,6 +1298,129 @@ declaration lands at R38.*
   4 → 2 (4.24 measured, L); the TCP connect and subscribe rows; the controls
   `os-default` and two-write are red.
 - **Old behaviour:** `transport.uds_buffer: os-default`.
+- **Landed** (tear; mado and every other client take it at their next
+  tear-client bump with nothing to change). One profile opens every tear
+  socket: `tear_types::wire::socket`, unix-only, with nix a unix-only
+  dependency of tear-types — where §4.6 put it and R19 meant to move it, so
+  R19 now finds it there. `connect_uds` and `accept_uds` set `SO_SNDBUF` and
+  `SO_RCVBUF` to the configured `UdsBuffer` (256 KiB by default),
+  `connect_tcp` and `accept_tcp` set `TCP_NODELAY`, and each returns the
+  stream with any refused option beside it, so a refusal leaves a working
+  connection at the kernel's size instead of failing it; the daemon and the
+  holder log one. Every tear socket goes through it: the daemon's UDS and TCP
+  accepts, its links to holders (`HeldPty`'s dials), tear-client's control
+  connection, re-dials and subscriptions, the holder's accept, and the
+  WebSocket bridge's accept and dial — whose 50 ms accept poll stays, as R39
+  says. A scan of tear's product sources
+  (`tear-bench/tests/socket_profile.rs`) refuses a raw `UnixStream::connect`,
+  `TcpStream::connect`, `.accept()` or `.incoming()` outside that file, and
+  counts the profile's own opens so a scan that reads nothing cannot pass; it
+  reads code with strings and comments blanked and skips only the braces of a
+  `#[cfg(test)]` module, so product code after a test module is read (the
+  first cut stopped at a file's first test module, leaving five product
+  regions unread, among them `tear-core/src/inproc.rs`'s trailing `impl
+  InProcess`: a raw connect placed there read green then and reads red now).
+  Frames: `wire::Frame` encodes a body behind a reserved
+  4-byte header, so `write_msg` and every daemon response leave in one
+  `write`, byte-identical to the two-write frame; `write_frame` writes a body
+  it is handed with one vectored write; tear-client writes frames straight to
+  its socket rather than through an 8 KiB `BufWriter`, which split every frame
+  of 8 KiB or more, and reads through a 128 KiB buffer. The daemon wraps each
+  connection in `wire::BufferedStream`, a 128 KiB read buffer (one 64 KiB
+  `SendKeys` chunk and its envelope fit) that counts the reads that returned
+  bytes and the writes it passed on. The TCP accept blocks and
+  `DaemonHandle::stop` wakes it with a self-connect it holds open until the
+  loop has exited, so the woken accept profiles a live socket; a listener on
+  an unspecified address is woken through loopback. The self-connect gives up
+  after `WAKE_TIMEOUT` (1 s), and a stop whose wake failed waits at most 1 s
+  for the loop and then leaves it to exit at its next connection, so a
+  filtered address cannot hang a SIGTERM, where the 50 ms poll always exited.
+  Where the code refines the rung: the buffer is `transport.uds_buffer` in
+  tear.yaml, a positive byte count or `os-default`, read once at start (§7
+  rule 7); a refused value warns and keeps the profile for that entry alone,
+  and the bare tier is `os-default`. A `SetConfig` or `ReloadConfig` that
+  changes it is stored and logged as kept until the next start, not refused,
+  because an older mado's impose carries no `transport` at all. It reaches the
+  daemon's accepts, its holder links and its liveness probes (through
+  `InProcess::set_uds_buffer`, set before re-adoption dials), and the `tear`
+  CLI's, its MCP server's and the WebSocket bridge's dials, each reading it
+  once per process through `TransportConfig::read_once`, the daemon's own
+  reader. tear-client takes it through `Client::connect_transport_profiled`
+  and reads no file itself, so mado follows it only once mado passes its own
+  value, at its next tear-client bump; until then mado's sockets keep the
+  profile under `os-default`. A holder sizes its own end whatever the
+  daemon's configuration, because its argv is a fixed ABI that older holder
+  programs parse strictly (`HoldArgs::parse` refuses an unknown flag), so
+  passing the knob would break a pinned `holder_program`. The matrix
+  lands R8 with two count metrics: `syscalls`, the daemon's data-bearing reads
+  and its writes per request on request connections (`Count{max: 2}` on C2),
+  and `sockets`, per socket role the sockets whose own `getsockopt` reads
+  under the profile (`Count{max: 0}` on C2, C4 and C6-tcp, the bridge's roles
+  `Pending` on R39 because no harness drives a bridge; a role never observed
+  counts as one), both read from the daemon's and holders' probe dumps and
+  tearbench's own process; tear-types' `SocketRole` is matched by
+  `socket_case`, so a role without a row is E0004. C6-tcp's `round-trip` is
+  connect, subscribe and the replay frame's arrival,
+  `Floor{tcp-connect-subscribe, p50, 5}` — the same run's UDS path plus one
+  TCP round trip, k from the rung's acceptance (<1 ms and <2 ms over the
+  reference Mac's 0.55 ms) — and its `idle-wakeups` is an idle TCP daemon's
+  context switches a second over an idle UDS daemon's, `Count{max: 2}`. The
+  controls: the kept configuration `uds-buffer-os-default`, and three faults,
+  because a frame in two writes, Nagle and the accept poll are bad states
+  rather than settings: `two-write-framing` (it was declared a kept
+  configuration), `nagle` (both ends) and `accept-poll`. `nagle` reddens
+  C6-tcp `sockets` alone, and `accept-poll` reddens C6-tcp `idle-wakeups` and
+  `round-trip`: the 29.6 ms connect and 53.6 ms subscribe (H) are the accept
+  poll's, not Nagle's. With the poll alone armed the harness read the
+  connect at 29.8 ms, the subscribe at 59.1 ms and the replay frame 88.8 ms
+  after the connect began (p50, n=30), the pre-R8 binary's 29.8, 57.7 and
+  88.3 ms; with Nagle armed on the daemon, with or without two writes a
+  frame, and the accept blocking, the replay frame came 1.07 ms after the
+  connect began against 1.11 ms clean in the same run root (load average
+  13–14), because fresh loopback connections are acknowledged promptly. The
+  first cut declared `round-trip` in `nagle`'s red set, a control that could
+  not redden it: a run with quiet sentinels reads it within with Nagle on.
+  Against the pre-rung
+  code — this tree with the profile, the one-write frames, the read buffer and
+  the blocking accept reverted to today's shape, the probes kept — the
+  structural tier was red: every socket of six roles under the profile (10 of
+  10 daemon accepts, 8 of 8 client dials, 4 and 4 holder ends, 5 and 4 TCP
+  sockets with Nagle on), 4.00 syscalls a request (2,560 reads and 2,556
+  writes over 1,280 requests), and 17.9 extra wakeups a second (21.9 against
+  4.0). The pre-R8 binary itself, driven by this harness, connected over TCP
+  in 29.8 ms, subscribed in 57.7 ms and saw the replay frame 88.3 ms after the
+  connect began (p50, n=30), 110× its own UDS path's 0.80 ms, and added 17.7
+  wakeups a second; the source scan finds 14 raw opens in the pre-rung tree.
+  On R8, with 0 cells over and 13 within, every role read 0 under, 2.00
+  syscalls a request (1,320 reads and 1,318 writes over 1,320 requests; the
+  two without a write are subscriptions, promoted before their
+  acknowledgement), and −0.04 extra wakeups (3.96 against 4.00);
+  `uds-buffer-os-default` reddened C2 (10 of 10 accepts, 8 of 8 dials) and C4
+  (4 of 4 holder links, while 0 of 4 holder ends, which size themselves),
+  `two-write-framing` 3.00 (2,576 writes over 1,290 requests), `accept-poll`
+  19.6, and `nagle` C6-tcp `sockets` (5 of 5, 4 of 4) with `round-trip` read
+  `Blind`; the run exits 1 only on the blind streak, its third consecutive run
+  with loud sentinels. The timing tier measured the replay frame 0.60 ms after
+  a TCP connect began against 0.18 ms over UDS plus a 14.8 µs TCP round trip,
+  3.0× of a 5× budget, and read `Blind`, as every timing cell on this host
+  does: its UDS one-way sentinel reads 0.52–0.56× the reference Mac's (§5 R6),
+  at load averages 10–14. So by the red-on-today rule (§6) `round-trip` guards
+  against regression until a quiet run reads the pre-rung code red; its raw
+  pre-rung reading is 110× the floor. The §7 pairings, each against the other
+  side's build: the pre-R8 daemon with R8's client and R8's daemon with the
+  pre-R8 client each delivered 20 of 20 keys at 3,000 rows with 0 re-dials, a
+  16 MiB paste whole (0 B missing, the child's checksum equal) and three 64
+  MiB floods complete in 65,537 frames; R8's daemon fixes an old client's TCP
+  stall from its own side (connect 0.95 ms and subscribe 0.90 ms p50, where
+  the pre-R8 daemon took 29.8 and 57.7 ms); R8's daemon over a pre-R8 holder
+  and the pre-R8 daemon over an R8 holder each recovered a muted holder with 0
+  B lost (the `muted-holder` compatibility cells). Holder risk: a holder
+  spawned after R8 sizes its accepted sockets and logs a refused option,
+  through tear-types, which the `tear` binary already linked; its protocol,
+  its argv and `PROTO` are unchanged, holders already running keep their own
+  end at the kernel's size until their shell exits (no R16), and a new
+  daemon's sized end talks to an old holder's unsized one, and an old daemon
+  to a new holder, without negotiation.
 
 #### R9 · Screen-first reads
 *Interim on the path · after R3 · these requests become the bulk lane's at
@@ -1636,8 +1759,10 @@ R37.*
   the session connection and old peers; one vectored write per frame
   (`IoSlice::advance_slices`, since `write_all_vectored` is unstable);
   header-then-body reads from one buffered reader into reused buffers; a
-  writer-side cap that refuses before writing; R8's socket profile moves here
-  under `cfg(unix)`, with nix as a unix-only dependency.
+  writer-side cap that refuses before writing; R8's socket profile already
+  lives here (`tear_types::wire::socket`, under `cfg(unix)`, with nix a
+  unix-only dependency), so every framer this rung merges opens its sockets
+  through it.
 - **Effect:** the holder's decode 3.33 → 0.67 µs per 64 KiB (round trip 5.44 →
   1.67 µs, F-f); 11.5 → 19.4 GiB/s at 64 KiB frames (D); two framers with the
   same length prefix and cap become one — duplication rather than convergence,
@@ -1646,8 +1771,9 @@ R37.*
   cap (S).
 - **Gate:** tamotsu's protocol tests stay byte-identical (PROTO 1 holders
   outlive daemons); a raw 64 KiB frame round-trips within 1.5× the same run's
-  lean floor; an rg gate refuses raw `TcpStream::connect` and
-  `TcpListener::accept` outside the profile.
+  lean floor; R8's socket-profile scan (`tear-bench/tests/socket_profile.rs`)
+  keeps refusing a raw `UnixStream::connect`, `TcpStream::connect`,
+  `.accept()` or `.incoming()` outside the profile.
 - **Old behaviour:** untagged framing on every connection that did not
   negotiate `lanes-v1`.
 
@@ -2378,7 +2504,9 @@ switches on every control whose rung has landed: R1's `audit-every-key`,
 R3's four (§5 R3), R4's `mute-sink` (the holder leaves a failed sink's
 socket open, as every holder before R4 does) and `store-lease-off` (the
 daemon declares no incarnation and never checks the lease), R6's
-`array-encoder`, R7's `old-splitter`, R10's two in the window cells
+`array-encoder`, R7's `old-splitter`, R8's four — the kept configuration
+`uds-buffer-os-default` and the faults `two-write-framing`, `nagle` and
+`accept-poll` (§5 R8) — R10's two in the window cells
 below, the kept configuration `pane-fate-poll` and the `wake-off` fault, and
 R5's three, the kept configuration `cursor-keys-via-rpc` (mado's
 `input.cursor_keys_source: daemon-rpc`) and the faults
@@ -2475,9 +2603,10 @@ negative controls. `Case` is C1–C13 with typed sub-variants (`C6{Tcp, Ssh,
 WsBridge}`, `C7{Attach, Switch, Reattach, Readopt}`, `C12{Keys, Paste,
 Mouse}`). `Variant` is runtime × `Durability` × transport × band ×
 `JournalSync`, mapped from the product's own enums by exhaustive matches.
-tear's `Durability` and `HostRole` and tear-client's `Transport` are not
-`non_exhaustive` (S) and are matched in tear-bench, so a variant that lands
-without a row is E0004 in tear's workspace build; mado's `TearRuntime` and
+tear's `Durability` and `HostRole`, tear-client's `Transport` and
+tear-types' `SocketRole` are not `non_exhaustive` (S) and are matched in
+tear-bench (`socket_case` since R8), so a variant that lands without a row
+is E0004 in tear's workspace build; mado's `TearRuntime` and
 madori's `FramePacing` live in repositories that depend on tear, not the
 reverse, so they are matched in mado's bench crate and a new variant there
 goes red when mado builds against it — for madori, at mado's next lock bump. A
@@ -2544,7 +2673,7 @@ kotae's four outcomes, so blind never reads as found.
 
 | Tier | What | Where | When |
 |---|---|---|---|
-| structural | count metrics (RPCs, bytes, frames, flushes, parses, encodes, allocations per KiB, idle ticks, paints per change), negative controls, `trybuild` proofs, the ledger test | the static half — the matrix's const checks, `trybuild` proofs and each rung's own tests (R3's `tear-client/tests/wire_loss.rs`) — in tear's test gate on Linux with `--all-features`, and `ci.yml` on pull requests; the measured cells and the negative controls only through `tearbench gate --tier structural`, which no CI job runs yet, so by hand on the reference Mac | the static half on every push; the gate at every rung boundary |
+| structural | count metrics (RPCs, bytes, frames, flushes, parses, encodes, allocations per KiB, idle ticks, paints per change, daemon syscalls per request, sockets under the profile), negative controls, `trybuild` proofs, the ledger test | the static half — the matrix's const checks, `trybuild` proofs and each rung's own tests (R3's `tear-client/tests/wire_loss.rs`) — in tear's test gate on Linux with `--all-features`, and `ci.yml` on pull requests; the measured cells and the negative controls only through `tearbench gate --tier structural`, which no CI job runs yet, so by hand on the reference Mac | the static half on every push; the gate at every rung boundary |
 | timing | floor-relative latency and throughput, A/B against the previous release in interleaved ABBA blocks on one VM; a regression is a bootstrap 95 % lower bound of head/base p50 above 1.10, retried once | pleme-io/actions' `benchmark-runner`, extended rather than forked: its body becomes a `run.tlisp` that runs `tearbench gate --tier timing` and fails on the matrix's verdicts, where today it runs `cargo bench` under `\|\| true` and reports 0 regressions whatever happens (S actions `benchmark-runner/action.yml`); never on pull requests | every push to `main` and nightly; report-only for a new host class's first two weeks |
 | reference | every tier | `nix run .#bench -- gate --tier all` on the reference Mac | at every rung boundary; the receipt and the red run go in the commit message |
 
@@ -2633,8 +2762,8 @@ older daemon with state a newer one wrote; C6 adds skew across hosts.
    `gui_tear_attach.rs:1811-1825`; daemon `lib.rs:1299-1330`), cannot reset
    this plan's keys, the operator's escape hatches and the gate's controls
    among them. Keys that change durability or delivery semantics —
-   `journal.*`, `lanes.*`, `checkpoint`, `sessions.*` — are read once at
-   start, as SESSION-DURABILITY §7 already does for `sessions`.
+   `journal.*`, `lanes.*`, `checkpoint`, `sessions.*`, `transport.*` — are
+   read once at start, as SESSION-DURABILITY §7 already does for `sessions`.
 
 | Pairing | What happens |
 |---|---|
@@ -2698,7 +2827,10 @@ gate can see the bad state; *Not covered* names what the tier does not reach.
 | two authorities on one holder | a store lease ordered by incarnation; `Displaced` is terminal unless the store's counter is behind the incarnation the holder saw (a lost lease file), when the lease is raised above it and the daemon re-attaches | two daemons on one store for 10 s (C7-readopt `authorities`, `Exactly{n: 1}`: 2 before R4); the store-lease-off fault (2, with 5 attaches in 10 s) | PROTO-1 holders obey the lease only through the daemons; a daemon before R4 beside an R4 one is left attached and silent, not stopped; a lease that cannot be taken runs undeclared, as before R4 | only-mitigated (C4) |
 | a holder upgrade that ends a shell | a preflight of the new image's adoption ABI; the journal drained before exec; one canary first | a rollback; an image that panics at startup | an image that passes the preflight and fails after the exec | only-mitigated (C2) |
 | unbounded history in RAM | `max_bytes` wired | the RSS row with `max_bytes` set | the default stays unlimited by operator decision (§8.2), at ~1–1.5× the text | only-mitigated (C1) |
-| Nagle on a tear TCP socket | one connect and accept path sets `TCP_NODELAY` | an rg gate; the Nagle probe | a bypass outside the profile | only-mitigated (C1) |
+| Nagle on a tear TCP socket | every tear TCP socket — the daemon's accept, tear-client's dial, the bridge's accept and dial — is opened through `tear_types::wire::socket` (`accept_tcp`, `connect_tcp`), which sets `TCP_NODELAY`; a scan of tear's product sources refuses a raw `TcpStream::connect`, `TcpStream::connect_timeout`, `UnixStream::connect`, `.accept()` or `.incoming()` outside that file, reading code with strings and comments blanked and skipping only a `#[cfg(test)]` module's braces | the `nagle` fault: C6-tcp `sockets` (5 of 5 daemon and 4 of 4 client TCP sockets read Nagle on, 2026-10-08); `every_tear_socket_is_opened_through_the_profile`, red against the pre-rung sources (14 raw opens) and against a raw connect placed after `tear-core/src/inproc.rs`'s test module, which the first cut of the scan read green; `the_scan_sees_a_bypass_and_skips_only_a_test_module` and `the_scan_reads_the_product_code_after_a_test_module` | a socket a dependency opens; a call the scan's five patterns do not name, or one a macro builds; the bridge's sockets, which no harness drives before R39; Nagle costs no measured time on today's path (one write a frame, a blocking accept: the replay frame 1.07 ms after a TCP connect with the fault on the daemon against 1.11 ms clean), so the count is its only red run | only-mitigated (C1) |
+| a TCP accept that polls | the daemon's TCP accept blocks, and `DaemonHandle::stop` wakes it with a self-connect bounded by `WAKE_TIMEOUT` (1 s); a stop whose wake failed waits at most 1 s for the loop and leaves it to exit at its next connection | the `accept-poll` fault: C6-tcp `round-trip` 88.8 ms p50 against a 1.41 ms limit (n=30) and `idle-wakeups` +18.6 a second against `Count{max: 2}`, in a standalone run whose sentinels were not read (2026-10-08); `a_wake_that_cannot_connect_gives_up_within_its_timeout`, red at 75.0 s with the wake's plain `connect` | the bridge's accept, which keeps its 50 ms poll until R39; a stop whose wake failed leaves the accept thread running until its next connection; `round-trip` grades only with quiet sentinels, and no quiet run has read the pre-rung code red yet | only-mitigated (C1) |
+| a tear UDS left at the kernel's buffer size | every tear UDS end — the daemon's accept, its holder links and probes, tear-client's dial, the holder's accept, the bridge's dial — is opened through `tear_types::wire::socket`, which sets `SO_SNDBUF` and `SO_RCVBUF` to 256 KiB unless `transport.uds_buffer: os-default` says otherwise; the daemon, the `tear` CLI and MCP server and the bridge read that key, and tear-client takes it through `connect_transport_profiled`; under `bench-probes` each end reads both options back and counts itself under the profile when either is short | the `uds-buffer-os-default` control: C2 and C4 `sockets`; the socket-profile scan | the ends that do not follow the key: a holder's own end (its argv is a fixed ABI that older holder programs parse strictly) and mado's dials until mado passes its value; a kernel that caps the buffer below 256 KiB (Linux reports twice the request, capped at twice `net.core.wmem_max`) reads as under, never within; a refused `setsockopt` leaves a working connection at the kernel's size, logged by the daemon, the holder and the bridge and silent in tear-client | only-mitigated (C1) |
+| a frame written as a length write and a body write | `wire::Frame` encodes a body behind a reserved 4-byte header, so `write_msg` and every daemon response is one `write`, and `write_frame` writes a body it is handed with one vectored write; the daemon reads through a 128 KiB buffer per connection, so a frame that has arrived whole is one `read` | the `two-write-framing` fault: C2 `syscalls` 3.0 per request against 2; `a_message_leaves_in_one_write_byte_identical_to_the_two_write_frame`; `a_buffered_connection_takes_whole_frames_in_one_read_where_a_raw_one_takes_two_a_frame` | a writer whose `write_vectored` is the default, which takes `write_frame`'s header and body apart; a hand-written frame; a frame larger than the socket buffer, which takes as many calls as the kernel needs | only-mitigated (C1) |
 | a shell started outside the default band | the daemon's `session-host` class makes every holder it spawns, and so every shell, an `Interactive` launchd descendant; the holder resets its main thread before spawning | the `proc_pidinfo` row through the production `NewSession` RPC, the daemon at `session-host` and at `xpc-adaptive` | panes born before R2: launchd's band is not clearable on a running process (R1); whether `posix_spawn` carries the caller's QoS (§8.3) | only-mitigated (C1) |
 | an allocation per line feed | row recycling | the counting allocator; the allocating-row fault | — | only-mitigated (C1) |
 | output that never wakes a parked window | every tear producer's constructor takes the window's waker, and a chunk and the stream's end ring it, after `InProcess` releases its locks; madori mints wakers only from the `AppBuilder` whose loop connects them, and `Turnstile::redraw`, the only code that lowers the doorbell's flag, lowers it before the consumer's dispatch drains | loom: the flag lowered after the drain loses an item (`lowering_the_flag_after_the_drain_loses_a_wake`); `Turnstile::redraw` mutated to drain first strands the item behind the drain (`a_ring_that_lands_while_the_loop_drains_is_answered_by_the_next_turn`); a no-op waker leaves a parked madori window at 0 redraws, 0 of 20 on the real loop; a fan-out or detach that rings under the subscribers lock wedges `a_subscriber_s_waker_rings_after_every_lock_is_released`; tearbench's `wake-off` control on C3/present (p50 9.47 ms armed against 1.15 ms clean, same run; graded `Blind` that run by a sentinel) | a producer built with `Waker::noop()` — the one-shot path's feeder thread rings after it feeds instead; a `Drains` impl that dispatches outside its drain; mado's switch, injection and config-reload channels still ride the tick until R11 | only-mitigated (C1) |

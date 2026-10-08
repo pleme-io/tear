@@ -40,6 +40,7 @@ fn main() -> Result<()> {
     let bridge = tear_ws_bridge::start(tear_ws_bridge::BridgeConfig {
         listen: cli.listen,
         tear,
+        uds_buffer: tear_config::TransportConfig::read_once().uds_buffer,
     })?;
     info!(listen = %bridge.listen, "tear-ws-bridge ready");
     println!("tear-ws-bridge listening on ws://{}", bridge.listen);

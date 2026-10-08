@@ -64,7 +64,7 @@ impl TearMcp {
     }
 
     fn client(&self) -> Result<Client, String> {
-        Client::connect(&self.socket_path)
+        crate::dial(tear_client::Transport::Unix(self.socket_path.clone()), None)
             .map_err(|e| format!("connect to {} failed: {e}", self.socket_path.display()))
     }
 }

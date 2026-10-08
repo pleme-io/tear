@@ -5,6 +5,7 @@ pub mod isolation;
 pub mod procs;
 pub mod reproduce;
 pub mod rig;
+pub mod transport;
 pub mod window;
 
 use std::fs::{self, OpenOptions};
@@ -306,7 +307,8 @@ pub fn isolated_rig_with(
 ) -> io::Result<(daemon::Daemon, rig::Rig)> {
     let mut d = daemon::Daemon::start_with(h, variant, tag, opts)?;
     let rig = rig::Rig::daemon(d.client()?, d.transport.clone(), variant, &d.label, d.pid)
-        .with_auth(d.auth_token.clone());
+        .with_auth(d.auth_token.clone())
+        .with_uds_buffer(d.uds_buffer);
     let probe = rig.echo_pane("isolation-probe");
     std::thread::sleep(std::time::Duration::from_millis(800));
     let isolated = d.require_isolated(h);

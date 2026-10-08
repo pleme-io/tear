@@ -156,10 +156,13 @@ authoring either learn one mental model.
 
 - **Tmux backend is permanent**, not transitional — remote hosts that
   have tmux but not tear must remain operable indefinitely.
-- **`tear-types` carries no runtime deps** beyond `serde` + `blake3` +
-  `thiserror` + `anyhow`. Third-party drivers should be able to
-  implement `MultiplexerControl` without pulling tokio / portable-pty
-  / etc into their tree.
+- **`tear-types` carries no runtime** — no tokio, no portable-pty, no
+  async executor. Its dependencies are serde and its codec (`ciborium`,
+  `serde_bytes`, `serde_json`), `blake3`, `thiserror`, `anyhow`, `okiba`,
+  `kukaku`, `ishou-tokens` and, on unix only, `nix` for the socket profile
+  (`wire::socket`, PERFORMANCE.md R8). Third-party drivers should be able
+  to implement `MultiplexerControl` without pulling a runtime into their
+  tree, and mado-web (wasm32) builds it without the unix half.
 - **Shikumi config style is shared with mado** — never introduce a
   tear-specific config dialect that mado can't read or vice versa. If
   a new config knob makes sense on both apps, name + shape it the

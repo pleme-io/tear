@@ -1727,11 +1727,15 @@ pub const PROBE_BACKED: &[Cell] = &[
     Cell::new(Case::C12(Input::Keys), Metric::Rpcs),
     Cell::new(Case::C7(Handover::Attach), Metric::Replays),
     Cell::new(Case::C7(Handover::Attach), Metric::Modes),
+    Cell::new(Case::C2, Metric::Syscalls),
+    Cell::new(Case::C2, Metric::Sockets),
+    Cell::new(Case::C4, Metric::Sockets),
+    Cell::new(Case::C6(Remote::Tcp), Metric::Sockets),
 ];
 
 fn without_probes(cell: Cell) -> String {
     format!(
-        "{} reaches PaneGrid through tear-core's bench-probes feature; this build has none",
+        "{} is read through the product's bench-probes feature; this build has none",
         cell.name()
     )
 }
@@ -1955,7 +1959,12 @@ pub fn restart(
     Ok(())
 }
 
-pub fn connect(h: &Harness, rig: &Rig, reps: usize) -> io::Result<()> {
+pub struct Connected {
+    pub cells: Vec<(Cell, f64)>,
+    pub floor: Vec<f64>,
+}
+
+pub fn connect(h: &Harness, rig: &Rig, reps: usize, tag: Tag) -> io::Result<Connected> {
     let (sid, pane, _sub) = rig.echo_pane("connect")?;
     let t = rig
         .transport
@@ -1963,9 +1972,18 @@ pub fn connect(h: &Harness, rig: &Rig, reps: usize) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("connect needs a daemon"))?;
     let cell = (rig.variant.transport == TransportKind::Tcp)
         .then(|| Cell::new(Case::C6(Remote::Tcp), Metric::RoundTrip));
+    let floor = Floor::UdsConnectSubscribe;
+    let mut out = Connected {
+        cells: Vec::new(),
+        floor: Vec::new(),
+    };
     for rep in 0..reps {
         let t0 = Instant::now();
-        let c = tear_client::Client::connect_transport(t.clone())?;
+        let c = tear_client::Client::connect_transport_profiled(
+            t.clone(),
+            rig.auth.clone(),
+            rig.uds_buffer,
+        )?;
         let conn = t0.elapsed();
         let (tx, rx) = std::sync::mpsc::channel::<Instant>();
         let t1 = Instant::now();
@@ -1976,12 +1994,12 @@ pub fn connect(h: &Harness, rig: &Rig, reps: usize) -> io::Result<()> {
             .map_err(|e| io::Error::other(e.to_string()))?;
         let sub = t1.elapsed();
         let first = rx.recv_timeout(Duration::from_secs(5)).ok();
-        let mut s = Sample::new("connect", &rig.label, "connect", rep, ns(conn), Unit::Ns);
-        if let Some(c) = cell {
-            s = s.cell(c);
-        }
-        h.emit(s);
-        h.emit(
+        tag.emit(
+            h,
+            Sample::new("connect", &rig.label, "connect", rep, ns(conn), Unit::Ns),
+        );
+        tag.emit(
+            h,
             Sample::new("connect", &rig.label, "subscribe", rep, ns(sub), Unit::Ns).detail(
                 format!(
                     "first-frame={:?}",
@@ -1989,12 +2007,41 @@ pub fn connect(h: &Harness, rig: &Rig, reps: usize) -> io::Result<()> {
                 ),
             ),
         );
+        let whole = first.map_or(f64::NAN, |f| ns(f.saturating_duration_since(t0)));
+        let s = if let Some(c) = cell {
+            out.cells.push((c, whole));
+            Sample::new(
+                "connect",
+                &rig.label,
+                "connect-to-first-frame",
+                rep,
+                whole,
+                Unit::Ns,
+            )
+            .cell(c)
+        } else {
+            out.floor.push(whole);
+            Sample::new(
+                &format!("floor:{}", floor.name()),
+                &rig.label,
+                floor.name(),
+                rep,
+                whole,
+                Unit::Ns,
+            )
+        };
+        tag.emit(h, s.ok(first.is_some()).detail(format!(
+            "connect {:.3} ms, subscribe {:.3} ms, the replay frame {:?} after the subscribe began",
+            conn.as_secs_f64() * 1e3,
+            sub.as_secs_f64() * 1e3,
+            first.map(|f| f.saturating_duration_since(t1))
+        )));
         drop(handle);
         drop(c);
         thread::sleep(Duration::from_millis(20));
     }
     rig.kill(sid);
-    Ok(())
+    Ok(out)
 }
 
 pub struct Stall {

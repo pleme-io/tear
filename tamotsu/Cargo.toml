@@ -20,11 +20,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-bench-probes = ["dep:tear-types", "tear-types/bench-probes", "makimono/bench-probes"]
+bench-probes = ["tear-types/bench-probes", "makimono/bench-probes"]
 
 [dependencies]
 makimono = { workspace = true }
-tear-types = { workspace = true, optional = true }
+tear-types = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 ciborium = { workspace = true }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use makimono::{JournalBounds, PaneDir, Store};
 use tamotsu::proto::{FromHolder, PROTO, ToHolder, read_from_holder, write_to_holder};
 use tamotsu::{Authority, HeldPty, HoldArgs, HoldProgram, Revival};
+pub use tear_types::wire::socket::UdsBuffer;
 
 pub struct Scratch(pub PathBuf);
 
@@ -32,7 +33,7 @@ impl Drop for Scratch {
                 nix::sys::signal::Signal::SIGKILL,
             );
             let until = Instant::now() + Duration::from_secs(5);
-            while HeldPty::probe(&socket) && Instant::now() < until {
+            while HeldPty::probe(&socket, UdsBuffer::default()) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -79,6 +80,7 @@ pub fn revival(dir: &Path) -> Revival {
             ("PS1".into(), "$ ".into()),
             ("TERM".into(), "dumb".into()),
         ],
+        uds_buffer: UdsBuffer::default(),
     }
 }
 
@@ -119,7 +121,7 @@ pub fn wait_for(seen: &Seen, needle: &str) -> bool {
 }
 
 pub fn gone(socket: &Path) -> bool {
-    eventually(|| !HeldPty::probe(socket))
+    eventually(|| !HeldPty::probe(socket, UdsBuffer::default()))
 }
 
 pub fn child_pid(socket: &Path) -> Option<u32> {
@@ -160,7 +162,7 @@ pub fn spawn_holder(rv: &Revival) -> Child {
         .spawn()
         .unwrap();
     assert!(
-        eventually(|| HeldPty::probe(&rv.args.socket)),
+        eventually(|| HeldPty::probe(&rv.args.socket, UdsBuffer::default())),
         "the holder never answered"
     );
     child

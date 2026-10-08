@@ -88,9 +88,11 @@
 //! probe as "protocol 0 / no capabilities" and re-dials rather than
 //! failing.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 
 use serde::{Deserialize, Serialize};
+
+pub mod socket;
 
 use crate::{
     ControlError, Direction, LayoutKind, PaneId, PaneSnapshot, SessionId, TearPane, TearSession,
@@ -643,7 +645,7 @@ pub fn default_socket_path() -> std::path::PathBuf {
 /// past [`MAX_FRAME_BYTES`] is refused with [`FrameTooLarge`] before a
 /// byte is written, so the stream stays aligned.
 pub fn write_msg<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
-    write_frame(w, &encode(msg)?)
+    Frame::encode(msg)?.write_to(w)
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
@@ -663,7 +665,7 @@ pub fn write_frame<W: Write>(w: &mut W, body: &[u8]) -> io::Result<()> {
 
 #[cfg(feature = "bench-probes")]
 pub fn write_msg_uncapped<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
-    write_uncapped(w, &encode_uncapped(msg)?)
+    Frame::encode_uncapped(msg)?.write_to(w)
 }
 
 fn encode_uncapped<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
@@ -675,10 +677,186 @@ fn encode_uncapped<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
 
 fn write_uncapped<W: Write>(w: &mut W, body: &[u8]) -> io::Result<()> {
     let len = u32::try_from(body.len()).map_err(|_| FrameTooLarge::error(body.len()))?;
-    w.write_all(&len.to_be_bytes())?;
-    w.write_all(body)?;
-    w.flush()?;
+    let header = len.to_be_bytes();
+    if two_writes() {
+        w.write_all(&header)?;
+        w.write_all(body)?;
+        return w.flush();
+    }
+    write_all_vectored(w, &mut [IoSlice::new(&header), IoSlice::new(body)])?;
+    w.flush()
+}
+
+fn write_all_vectored<W: Write>(w: &mut W, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match w.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the stream took no byte of the frame",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
+}
+
+#[cfg(feature = "bench-probes")]
+fn two_writes() -> bool {
+    crate::probes::active(crate::probes::Fault::TwoWriteFraming)
+}
+
+#[cfg(not(feature = "bench-probes"))]
+const fn two_writes() -> bool {
+    false
+}
+
+const HEADER_BYTES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame(Vec<u8>);
+
+impl Frame {
+    pub fn encode<T: Serialize>(msg: &T) -> io::Result<Self> {
+        let frame = Self::encode_uncapped(msg)?;
+        let len = frame.body().len();
+        if len > MAX_FRAME_BYTES {
+            return Err(FrameTooLarge::error(len));
+        }
+        Ok(frame)
+    }
+
+    fn encode_uncapped<T: Serialize>(msg: &T) -> io::Result<Self> {
+        let mut bytes = vec![0u8; HEADER_BYTES];
+        ciborium::ser::into_writer(msg, &mut bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let len = bytes.len() - HEADER_BYTES;
+        let header = u32::try_from(len).map_err(|_| FrameTooLarge::error(len))?;
+        bytes[..HEADER_BYTES].copy_from_slice(&header.to_be_bytes());
+        Ok(Self(bytes))
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.0[HEADER_BYTES..]
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        if two_writes() {
+            w.write_all(&self.0[..HEADER_BYTES])?;
+            w.write_all(self.body())?;
+            return w.flush();
+        }
+        w.write_all(&self.0)?;
+        w.flush()
+    }
+}
+
+pub const READ_BUFFER_BYTES: usize = 128 * 1024;
+
+struct Tally<S> {
+    stream: S,
+    reads: u64,
+    writes: u64,
+}
+
+impl<S: Read> Read for Tally<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 {
+            self.reads += 1;
+        }
+        Ok(n)
+    }
+}
+
+pub struct BufferedStream<S> {
+    inner: BufReader<Tally<S>>,
+}
+
+impl<S: Read> BufferedStream<S> {
+    pub fn new(stream: S) -> Self {
+        Self::with_capacity(READ_BUFFER_BYTES, stream)
+    }
+
+    pub fn with_capacity(capacity: usize, stream: S) -> Self {
+        Self {
+            inner: BufReader::with_capacity(
+                capacity,
+                Tally {
+                    stream,
+                    reads: 0,
+                    writes: 0,
+                },
+            ),
+        }
+    }
+}
+
+impl<S> BufferedStream<S> {
+    #[must_use]
+    pub fn get_ref(&self) -> &S {
+        &self.inner.get_ref().stream
+    }
+
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.inner.get_ref().reads
+    }
+
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.inner.get_ref().writes
+    }
+}
+
+impl<S: Read> Read for BufferedStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact(buf)
+    }
+}
+
+impl<S: Read> BufRead for BufferedStream<S> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+impl<S: Write> Write for BufferedStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let t = self.inner.get_mut();
+        let n = t.stream.write(buf)?;
+        t.writes += 1;
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let t = self.inner.get_mut();
+        let n = t.stream.write_vectored(bufs)?;
+        t.writes += 1;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.get_mut().stream.flush()
+    }
 }
 
 /// Outcome of reading one frame off the wire.
@@ -1342,6 +1520,162 @@ mod tests {
         assert!(!refused_first.may_have_delivered());
         assert!(ControlError::Transport("lost".into()).may_have_delivered());
         assert!(!ControlError::NoSuchPane(PaneId::from_seed("p")).may_have_delivered());
+    }
+
+    struct Calls {
+        bytes: Vec<u8>,
+        writes: Vec<usize>,
+        cap: usize,
+    }
+
+    impl Calls {
+        fn new(cap: usize) -> Self {
+            Self {
+                bytes: Vec::new(),
+                writes: Vec::new(),
+                cap,
+            }
+        }
+    }
+
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.cap);
+            self.bytes.extend_from_slice(&buf[..n]);
+            self.writes.push(n);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            let mut left = self.cap;
+            for b in bufs {
+                let n = b.len().min(left);
+                self.bytes.extend_from_slice(&b[..n]);
+                left -= n;
+            }
+            let n = self.cap - left;
+            self.writes.push(n);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn two_write_form(msg: &Response) -> Vec<u8> {
+        let body = encode(msg).unwrap();
+        let mut out = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn a_message_leaves_in_one_write_byte_identical_to_the_two_write_frame() {
+        for len in [0usize, 1, 1_024, 8_192, 65_536, 1 << 20] {
+            let msg = Response::PaneBytes(vec![0x5a; len]);
+            let mut w = Calls::new(usize::MAX);
+            write_msg(&mut w, &msg).unwrap();
+            assert_eq!(w.writes.len(), 1, "{len} B: {:?}", w.writes);
+            assert_eq!(w.bytes, two_write_form(&msg), "{len} B");
+            let frame = Frame::encode(&msg).unwrap();
+            assert_eq!(frame.as_bytes(), w.bytes.as_slice());
+            assert_eq!(frame.body(), encode(&msg).unwrap().as_slice());
+        }
+    }
+
+    #[test]
+    fn a_pre_encoded_body_leaves_in_one_vectored_write_and_a_short_writer_still_gets_all_of_it() {
+        let msg = Response::PaneBytes(vec![7; 65_536]);
+        let body = encode(&msg).unwrap();
+        let mut w = Calls::new(usize::MAX);
+        write_frame(&mut w, &body).unwrap();
+        assert_eq!(w.writes, vec![body.len() + 4]);
+        assert_eq!(w.bytes, two_write_form(&msg));
+        let mut short = Calls::new(3);
+        write_frame(&mut short, &body).unwrap();
+        assert_eq!(short.bytes, two_write_form(&msg));
+        let mut whole = Calls::new(5);
+        Frame::encode(&msg).unwrap().write_to(&mut whole).unwrap();
+        assert_eq!(whole.bytes, two_write_form(&msg));
+    }
+
+    #[test]
+    fn a_frame_past_the_cap_is_refused_by_the_frame_encoder_too() {
+        let msg = Response::PaneBytes(vec![0; MAX_FRAME_BYTES]);
+        let err = Frame::encode(&msg).unwrap_err();
+        assert!(FrameTooLarge::of(&err).is_some_and(|n| n > MAX_FRAME_BYTES));
+    }
+
+    struct Reads<R> {
+        inner: R,
+        calls: usize,
+    }
+
+    impl<R: Read> Read for Reads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R> Write for Reads<R> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            Ok(bufs.iter().map(|b| b.len()).sum())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_buffered_connection_takes_whole_frames_in_one_read_where_a_raw_one_takes_two_a_frame() {
+        let mut wire = Vec::new();
+        write_msg(&mut wire, &Request::ListSessions).unwrap();
+        write_msg(
+            &mut wire,
+            &Request::SendKeys {
+                id: PaneId::from_seed("r8"),
+                bytes: vec![b'k'; INPUT_CHUNK_BYTES],
+            },
+        )
+        .unwrap();
+        assert!(wire.len() < READ_BUFFER_BYTES);
+        let mut buffered = BufferedStream::new(Cursor::new(wire.clone()));
+        assert!(matches!(
+            read_msg(&mut buffered).unwrap(),
+            Request::ListSessions
+        ));
+        assert!(matches!(
+            read_msg(&mut buffered).unwrap(),
+            Request::SendKeys { .. }
+        ));
+        assert_eq!(buffered.reads(), 1);
+        assert!(read_frame::<_, Request>(&mut buffered).is_err());
+        assert_eq!(
+            buffered.reads(),
+            1,
+            "the end-of-stream read returned no bytes"
+        );
+        let mut raw = Reads {
+            inner: Cursor::new(wire),
+            calls: 0,
+        };
+        let _: Request = read_msg(&mut raw).unwrap();
+        let _: Request = read_msg(&mut raw).unwrap();
+        assert_eq!(raw.calls, 4);
+        let mut w = BufferedStream::new(Reads {
+            inner: Cursor::new(Vec::new()),
+            calls: 0,
+        });
+        write_msg(&mut w, &Response::Ok).unwrap();
+        write_frame(&mut w, &encode(&Response::Ok).unwrap()).unwrap();
+        assert_eq!(w.writes(), 2);
     }
 
     #[test]

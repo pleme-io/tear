@@ -21,7 +21,7 @@ fn a_detached_session_keeps_its_process_and_replays_its_history_on_adoption() {
     drop(held);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
-        HeldPty::probe(&rv.args.socket),
+        HeldPty::probe(&rv.args.socket, UdsBuffer::default()),
         "detaching must not end the holder"
     );
 
